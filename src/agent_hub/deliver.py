@@ -23,6 +23,8 @@ from pathlib import Path
 
 from .client import Client, wait_for_quota, wait_for_tasks
 from .config import data_dir, private_dir
+from .delivery_evidence import (NAME as _NAME, SHA as _SHA, feature_rows, item_digest, item_rows,
+                                plan_digest, proven, records, stage_head)
 from .models import HubError, redact
 from .quota import is_quota_error_text
 from .review_verdict import review_verdict
@@ -31,10 +33,7 @@ from .seatbelt import (build_acceptance_profile, cleanup_task_tmpdir, create_tas
 from .verification import Verification
 from .workspaces import run_safe_git
 
-POLICY_VERSION = 2  # bump when the sandbox or the landing rules change: older records stop counting
 EXIT_CODES = {'done': 0, 'failed': 1, 'timeout': 2, 'needs_controller': 3}
-_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
-_SHA = re.compile(r'[0-9a-f]{40}')
 _FAMILIES = (('gemini', 'gemini'), ('claude', 'claude'), ('gpt', 'gpt'))
 _POOL_FAMILY = {'codex': 'gpt', 'claude': 'claude'}  # CLIs that only ever run their own vendor's models
 _ITEM_DEFAULTS = {'goal': '', 'protect': [], 'check_timeout': 1800, 'network': 'none', 'read': [], 'links': {},
@@ -81,13 +80,21 @@ def _check_item(raw):
         _bad(f'{item["id"]}.base 须为 40 位完整 SHA')
     for path in _strings(item.get('allow'), 'allow', required=True) + _strings(item['protect'], 'protect'):
         _relative(path, 'allow / protect')
+    _check_commands(item)
+    if type(item['core']) is not bool or not all(isinstance(item[k], str) for k in ('goal', 'review_focus')):
+        _bad('core 须为布尔值，goal / review_focus 须为字符串')
+    if set(_strings(item['authors'], 'authors')) - {'gemini', 'claude', 'gpt'}:
+        _bad('authors 只能是 gemini、claude、gpt')
+    _strings(item['reviewers'], 'reviewers', required=item['core'])
+    return item
+
+
+def _check_commands(item):
     _strings(item.get('checks'), 'checks', required=True)
     if type(item['check_timeout']) is not int or not 1 <= item['check_timeout'] <= 14400:
         _bad('check_timeout 须为 1–14400 秒')
-    if item['network'] not in {'none', 'loopback'}:
+    if not isinstance(item['network'], str) or item['network'] not in {'none', 'loopback'}:
         _bad('network 只能是 none 或 loopback')
-    if type(item['core']) is not bool or not all(isinstance(item[k], str) for k in ('goal', 'review_focus')):
-        _bad('core 须为布尔值，goal / review_focus 须为字符串')
     for field in ('links', 'env'):
         if not isinstance(item[field], dict) or not all(isinstance(v, str) and v for v in item[field].values()):
             _bad(f'{field} 须为字符串到字符串的对象')
@@ -99,15 +106,34 @@ def _check_item(raw):
         conflict = sensitive_read_conflict(path)
         if conflict:
             _bad(f'read / links 不能放行凭据或会话目录：{path}（{conflict}）')
-    if set(_strings(item['authors'], 'authors')) - {'gemini', 'claude', 'gpt'}:
-        _bad('authors 只能是 gemini、claude、gpt')
-    _strings(item['reviewers'], 'reviewers', required=item['core'])
-    return item
+
+
+def _check_features(raw, item_ids):
+    if not isinstance(raw, list) or not raw:
+        _bad('features 须为非空列表')
+    defaults = {k: _ITEM_DEFAULTS[k] for k in ('check_timeout', 'network', 'read', 'links', 'env')}
+    result, seen = [], set()
+    for spec in raw:
+        if not isinstance(spec, dict) or set(spec) - set(defaults) - {'id', 'action', 'items', 'checks'}:
+            _bad('功能字段无效')
+        ident, action = spec.get('id'), spec.get('action')
+        if not isinstance(ident, str) or not _NAME.fullmatch(ident) or ident.lower() in seen:
+            _bad('功能 id 无效或重复')
+        seen.add(ident.lower())
+        if not isinstance(action, str) or not action.strip() or len(action) > 500 or '\0' in action:
+            _bad('action 须为 1–500 字符的用户操作说明')
+        members = _strings(spec.get('items'), 'feature.items', required=True)
+        if len(set(members)) != len(members) or set(members) - item_ids:
+            _bad('功能引用了未知或重复的条目')
+        feature = {**defaults, **spec}
+        _check_commands(feature)
+        result.append(feature)
+    return result
 
 
 def parse_manifest(raw):
-    if not isinstance(raw, dict) or set(raw) - {'batch', 'repo', 'stage', 'work_item_id', 'items'}:
-        _bad('顶层只能有 batch、repo、stage、work_item_id、items')
+    if not isinstance(raw, dict) or set(raw) - {'batch', 'repo', 'stage', 'work_item_id', 'items', 'features'}:
+        _bad('顶层只能有 batch、repo、stage、work_item_id、items、features')
     if not isinstance(raw.get('batch'), str) or not _NAME.fullmatch(raw['batch']):
         _bad('batch 须为 1–64 位字母、数字、点、下划线或连字符')
     repo = raw.get('repo')
@@ -127,8 +153,10 @@ def parse_manifest(raw):
         _bad('work_item_id 须为非空字符串')
     if any(item['core'] for item in items) and not wid:
         _bad('有核心条目时必须填 work_item_id')
-    return dict(batch=raw['batch'], repo=str(Path(repo).resolve()), stage=stage,
-                work_item_id=raw.get('work_item_id'), items=items)
+    manifest = dict(batch=raw['batch'], repo=str(Path(repo).resolve()), stage=stage, work_item_id=wid, items=items)
+    if 'features' in raw:
+        manifest['features'] = _check_features(raw['features'], {item['id'] for item in items})
+    return manifest
 
 
 def _write_json(path, value):
@@ -363,6 +391,7 @@ class Delivery:
         self.directory = Path(root) / 'deliveries' / batch
         self.state_path = self.directory / f'item-{item_id}.json'
         self.item_id = item_id
+        self.features = []
         self.deadline = time.monotonic() + timeout
         self.load()
 
@@ -375,9 +404,8 @@ class Delivery:
         self.item = next((i for i in self.manifest['items'] if i['id'] == self.item_id), None)
         if self.item is None:
             raise HubError('NOT_FOUND', '清单里没有这个条目')
-        self.digest = hashlib.sha256(json.dumps(
-            [POLICY_VERSION, self.repo, self.stage, self.manifest['work_item_id'], self.item],
-            sort_keys=True).encode()).hexdigest()
+        self.digest = item_digest(self.manifest, self.item)
+        self.plan = plan_digest(self.manifest)
         try:
             self.state = json.loads(self.state_path.read_text(encoding='utf-8'))
         except FileNotFoundError:
@@ -464,10 +492,7 @@ class Delivery:
 
     def proven(self, commit, record):
         """Landing evidence for exactly this commit under the current manifest entry."""
-        if record.get('digest') != self.digest or not (record.get('acceptance') or {}).get('passed'):
-            return False
-        review = record.get('review') or {}
-        return not self.item['core'] or (review.get('verdict') == 'PASS' and review.get('verified_sha') == commit)
+        return proven(self.item, self.digest, commit, record)
 
     def prepare(self, candidate):
         """(stage head, commit to land, already landed)."""
@@ -665,14 +690,72 @@ class Delivery:
 
     # -- flow
 
+    def inspect_features(self, commit, *, incoming=False):
+        if not self.manifest.get('features'):
+            return []
+        try:
+            items = item_rows(self.directory, self.manifest, commit)
+            return feature_rows(self.directory, self.manifest, commit, items, self.item_id if incoming else None)
+        except (ValueError, OSError, HubError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
+            raise Stop('needs_controller', '功能验收证据不可用，请核对清单、分支和交付记录') from error
+
+    def check_features(self, commit, *, incoming=False):
+        """Run every complete scenario, including those unrelated to the last changed file."""
+        self.features = self.inspect_features(commit, incoming=incoming)
+        for feature, row in zip(self.manifest.get('features', []), self.features):
+            if row['missing'] or (incoming and row['state'] == 'passed'):
+                continue
+            ident = row['id']
+            path = self.directory / f'feature-{ident}.json'
+            log = self.directory / f'feature-{ident}-{commit[:12]}.log'
+            evidence = run_acceptance(self.repo, commit, feature, log, self.deadline)
+            entries = records(path)
+            entries.pop(commit, None)
+            entries[commit] = dict(evidence, commit=commit, digest=self.plan, inputs=row['inputs'])
+            try:
+                with Verification.landing_fence(self.directory.parent.parent / 'tasks.db',
+                                                self.manifest['work_item_id'], None, **self.lease):
+                    _write_json(path, {'records': entries})
+            except HubError as error:
+                raise Stop('needs_controller', f'{error.code} {error}') from error
+            row.update(state='passed' if evidence['passed'] else 'failed', checked_sha=commit)
+            if not evidence['passed']:
+                raise Stop('failed', f'功能 {ident} 联合验收失败，{evidence["reason"]}。日志 {log}')
+
+    def verify(self):
+        """Explicit batch verification never changes refs or dispatches an executor."""
+        head = None
+        try:
+            expected = self.plan
+            with self.lock('stage', self.repo, self.stage):
+                if self.plan != expected or not self.manifest.get('features'):
+                    raise Stop('needs_controller', '清单已更改或尚未声明功能验收场景')
+                head = stage_head(self.manifest)
+                self.check_features(head)
+                with _locked(self.directory / '.manifest.lock', self.pause):
+                    self.load()
+                    if self.plan != expected or stage_head(self.manifest) != head:
+                        raise Stop('needs_controller', '验收期间清单或 stage 已变化，请重新验收')
+                    self.features = self.inspect_features(head)
+                    if any(row['state'] != 'passed' for row in self.features):
+                        raise Stop('needs_controller', '尚有功能未齐备或缺少当前提交的联合验收证据')
+            outcome, reason = 'done', '所有声明的功能已在当前 stage 通过联合验收'
+        except Stop as stop:
+            outcome, reason = stop.outcome, stop.reason
+        return dict(batch=self.manifest['batch'], stage=self.manifest['stage'], commit=head, outcome=outcome,
+                    reason=reason, features=self.features)
+
     def land(self, head, commit):
         with _locked(self.directory / '.manifest.lock', self.pause):
-            digest = self.digest
+            plan = self.plan
             self.load()  # judge by what is on disk now
             record = self.state['records'].get(commit)
-            if (self.digest != digest or not record or record.get('base') != head
+            if (self.plan != plan or not record or record.get('base') != head
                     or not self.proven(commit, record)):
                 raise Stop('needs_controller', f'{commit[:12]} 没有通过的验收（或审核）记录，拒绝合入')
+            self.features = self.inspect_features(commit, incoming=True)
+            if any(row['state'] not in {'passed', 'incomplete'} for row in self.features):
+                raise Stop('needs_controller', '缺少当前候选的功能验收证据，拒绝合入')
             try:
                 with Verification.landing_fence(self.directory.parent.parent / 'tasks.db',
                                                 self.manifest['work_item_id'], record.get('task_id'), **self.lease):
@@ -700,15 +783,17 @@ class Delivery:
                 candidate = dict(commit=commit, authors=[], task_id=None)
             else:
                 raise Stop('needs_controller', '--commit 须为仓库里存在的 40 位完整 SHA')
-            digest = self.digest
+            plan = self.plan
             while True:
                 with self.lock('stage', self.repo, self.stage):
-                    if self.digest != digest:
+                    if self.plan != plan:
                         raise Stop('needs_controller', '等待期间清单发生变化，请按新清单重跑')
                     head, target, landed = self.prepare(candidate)
                     if landed:
+                        self.features = self.inspect_features(head)
                         return self.report('done', '已合入', target, landed=True)
                     self.accept(target)
+                    self.check_features(target, incoming=True)
                     record = self.state['records'][target]
                     ready = not self.item['core'] or 'verdict' in record.get('review', {})
                     if ready and self.item['core']:
@@ -740,11 +825,31 @@ class Delivery:
                     base=record.get('base'), paths=record.get('paths', []),
                     checks=(record.get('acceptance') or {}).get('checks', []),
                     log=str(self.directory / f'{self.item_id}-{(commit or "")[:12]}.log'),
-                    review={k: review.get(k) for k in ('verdict', 'task_id', 'answer')})
+                    review={k: review.get(k) for k in ('verdict', 'task_id', 'answer')},
+                    **({'features': self.features} if self.features else {}))
+
+
+def verify_batch(root, batch, timeout=14400, lease=None):
+    if not isinstance(batch, str) or not _NAME.fullmatch(batch):
+        raise HubError('INVALID_ARGUMENT', '批次名称无效')
+    path = Path(root) / 'deliveries' / batch / 'manifest.json'
+    first = json.loads(path.read_text(encoding='utf-8'))['items'][0]['id']
+    return Delivery(None, root, batch, first, timeout, lease).verify()
+
+
+def render_features(report):
+    labels = {'passed': '已通过', 'failed': '未通过', 'incomplete': '待齐备',
+              'unverified': '尚未验收', 'stale': '须重验'}
+    return [f'功能 {row["id"]}  {row["action"]}  {labels[row["state"]]}  验收提交 {row["checked_sha"] or "无"}'
+            + ('  缺少 ' + ', '.join(row['missing']) if row['missing'] else '')
+            for row in report.get('features', [])]
 
 
 def render(report):
     """The one page a controller reads."""
+    if 'item' not in report:
+        return '\n'.join([f'# {report["batch"]}  {report["reason"]}', f'stage  {report["commit"] or "未知"}',
+                          *render_features(report)])
     lines = [f'# {report["batch"]}/{report["item"]}：{report["reason"]}（{report["outcome"]}）',
              f'提交：{report["commit"] or "无"}' + (f'（来自 {report["source"]}）'
                                                   if report['source'] not in {None, report['commit']} else ''),
@@ -762,7 +867,7 @@ def render(report):
         lines.append(f'审核：{review["verdict"] or "没有结论"}' + (f'（任务 {review["task_id"]}）'
                                                              if review['task_id'] else ''))
         lines += ['    ' + line for line in (review['answer'] or '').strip().splitlines()[-20:]]
-    return '\n'.join(lines)
+    return '\n'.join([*lines, *render_features(report)])
 
 
 def main(argv=None):
@@ -778,10 +883,13 @@ def main(argv=None):
     source.add_argument('--task', help='Hub 任务 ID，会先等它结束')
     source.add_argument('--commit', help='主控自己写的提交，40 位 SHA（核心条目须在清单填 authors）')
     run.add_argument('--land', action='store_true', help='通过后快进 stage；不加则只出结论')
-    run.add_argument('--timeout', type=int, default=14400, metavar='SECONDS')
-    run.add_argument('--controller-id')
-    run.add_argument('--controller-epoch', type=int)
-    run.add_argument('--json', action='store_true', help='输出 JSON 而不是一页文字')
+    verify = commands.add_parser('verify', help='在当前 stage 重验所有功能，不移动分支，不派发任务')
+    verify.add_argument('batch')
+    for command in (run, verify):
+        command.add_argument('--timeout', type=int, default=14400, metavar='SECONDS')
+        command.add_argument('--controller-id')
+        command.add_argument('--controller-epoch', type=int)
+        command.add_argument('--json', action='store_true', help='输出 JSON 而不是一页文字')
     args = parser.parse_args(argv)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # unwind: kill the check, remove its checkout
     try:
@@ -791,8 +899,11 @@ def main(argv=None):
             return 0
         lease = {k: v for k, v in (('controller_id', args.controller_id), ('controller_epoch', args.controller_epoch))
                  if v is not None}
-        report = Delivery(Client(), data_dir(), args.batch, args.item, args.timeout, lease).run(
-            args.task, args.commit, args.land)
+        if args.action == 'verify':
+            report = verify_batch(data_dir(), args.batch, args.timeout, lease)
+        else:
+            report = Delivery(Client(), data_dir(), args.batch, args.item, args.timeout, lease).run(
+                args.task, args.commit, args.land)
     except (HubError, OSError, ValueError, subprocess.SubprocessError) as error:
         payload = error.payload() if isinstance(error, HubError) else {'code': type(error).__name__,
                                                                       'message': redact(error)[:300]}

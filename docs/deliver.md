@@ -6,6 +6,7 @@
 python -m agent_hub deliver init <清单.json> [--replace]     # 派发前冻结清单
 python -m agent_hub deliver run <批次> <条目> (--task <ID> | --commit <40 位 SHA>) [--land] \
     [--timeout 秒] [--controller-id <ID> --controller-epoch <N>] [--json]
+python -m agent_hub deliver verify <批次> [--controller-id <ID> --controller-epoch <N>] [--json]
 ```
 
 退出码：0 完成；1 未通过（验收失败或审核 FAIL）；2 超时，重跑会继续；3 要主控处理（越界、冲突、结论无效等）。不加 `--land` 只出结论，不动 stage。
@@ -33,6 +34,28 @@ python -m agent_hub deliver run <批次> <条目> (--task <ID> | --commit <40 �
 | `authors` | 不经 Hub 写代码的模型家族（`gemini`、`claude`、`gpt`）；用 `--commit` 的核心条目必填 |
 
 `init` 把清单复制到 Hub 数据目录，之后只认这份副本，执行器改不到。`--replace` 换新版后，内容有变的条目旧记录失效。
+
+## 按用户动作联合验收
+
+可在顶层声明 `features`。例如两个条目分别实现“打开指定页”和“恢复上次位置”，各自单测都能通过，仍需确认同时存在时指定页优先。
+
+```json
+{
+  "features": [
+    {
+      "id": "F-17",
+      "action": "有历史位置时打开指定页，先显示指定页",
+      "items": ["link", "restore"],
+      "checks": ["test \"$(sh app.sh 2:B1 5)\" = 2:B1"]
+    }
+  ]
+}
+```
+
+- 每个功能要求唯一编号、操作说明、至少一个现有条目和一条命令。一个条目可以参与多个功能。功能检查独立配置 `check_timeout`、`network`、`read`、`links` 和 `env`，使用与条目相同的沙箱，默认断网。请在各条目的 `protect` 中保护联合测试脚本。
+- `stage` 只用于集成。首个组件可先进入，未凑齐的功能标为 `incomplete`。每次交付在实际待合入的完整 SHA 上检查**所有已齐备的场景**，包括与最后改动文件无关的场景。任一失败就不推进这次交付。单条 `run` 的 `done` 只针对该条目。
+- 批末执行 `deliver verify`，对当前分支头重新运行所有已齐备的场景。不会派发任务或移动分支。只有全部已声明场景均齐备、通过且清单和分支头未变时返回 0。没声明、缺少条目或版本变动返回 3。既有清单可继续运行 `run`，不自动补造联合验收。
+- 证据保存在同一批次的 `feature-<编号>.json`，记录实际检查 SHA、各组件的集成提交、清单摘要和命令结果。分支前移后旧记录只作历史参考，当前头显示 `stale`。运行 `verify` 后仍应在同一提交上执行项目全量验证和必要的跨家族终审。
 
 ## 规则
 

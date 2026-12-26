@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from agent_hub import deliver
-from agent_hub.deliver import Delivery, init_batch, parse_manifest, render
+from agent_hub.deliver import Delivery, init_batch, parse_manifest, render, verify_batch
 from agent_hub.models import HubError
 from agent_hub.seatbelt import seatbelt_available, sensitive_read_conflict
 from agent_hub.store import Store
@@ -395,6 +395,104 @@ class DeliverTest(unittest.TestCase):
         git(self.repo, 'worktree', 'remove', str(self.root / 'held'))
         git(self.repo, 'symbolic-ref', 'refs/heads/stage/b', 'refs/heads/main')
         self.assertIn('符号引用', self.run_item(commit=commit)['reason'])
+
+    def joint_manifest(self, command):
+        manifest = self.manifest()
+        manifest['items'].append(dict(id='j', base=self.base, allow=['other.sh'], checks=['test -f other.sh']))
+        manifest['features'] = [dict(id='F1', action='问候后读出第二条消息', items=['i', 'j'], checks=[command])]
+        init_batch(manifest, self.hub_dir, replace=True)
+        return manifest
+
+    def test_joint_acceptance_tracks_actual_integration_commit_and_rechecks_new_head(self):
+        self.joint_manifest('test "$(sh greet.sh) $(sh other.sh)" = "hi there"')
+        _, first = self.task('a', {'greet.sh': 'echo hi\n'})
+        _, second = self.task('b', {'other.sh': 'echo there\n'})
+        initial = self.run_item(commit=first)
+        self.assertEqual((initial['landed'], initial['features'][0]['missing']), (True, ['j']))
+        partial = verify_batch(self.hub_dir, 'b')
+        self.assertEqual((partial['outcome'], partial['features'][0]['state']), ('needs_controller', 'incomplete'))
+        final = self.run_item('j', commit=second)
+        head = self.stage()
+        self.assertNotIn(head, {first, second})
+        self.assertEqual(final['features'][0]['inputs'], {'i': first, 'j': head})
+        self.assertEqual(final['features'][0]['checked_sha'], head)
+        self.assertIn('已通过', render(final))
+        report = verify_batch(self.hub_dir, 'b')
+        self.assertEqual((report['outcome'], report['commit'], self.stage()), ('done', head, head))
+        _, moved = self.task('c', {'extra': 'new'}, base=head)
+        git(self.repo, 'update-ref', 'refs/heads/stage/b', moved, head)
+        replay = self.run_item('j', commit=second)['features'][0]
+        self.assertEqual((replay['state'], replay['target_sha'], replay['checked_sha']), ('stale', moved, head))
+        fresh = verify_batch(self.hub_dir, 'b')
+        self.assertEqual((fresh['features'][0]['checked_sha'], self.stage()), (moved, moved))
+        self.assertIn('已通过', render(fresh))
+
+    def test_joint_failure_blocks_both_orders_and_a_replaced_plan_cannot_reuse_a_pass(self):
+        for order in ('ij', 'ji'):
+            with self.subTest(order=order):
+                git(self.repo, 'update-ref', 'refs/heads/stage/b', self.base)
+                manifest = self.joint_manifest('false')
+                commits = {'i': self.task('a' + order, {'greet.sh': 'echo hi\n'})[1],
+                           'j': self.task('b' + order, {'other.sh': 'true\n'})[1]}
+                start, end = order
+                self.assertTrue(self.run_item(start, commit=commits[start])['landed'])
+                result = self.run_item(end, commit=commits[end])
+                self.assertEqual((result['outcome'], result['features'][0]['state'], self.stage()),
+                                 ('failed', 'failed', commits[start]))
+                manifest['features'][0]['checks'] = ['true']
+                init_batch(manifest, self.hub_dir, replace=True)
+                candidate = Delivery(self.hub, self.hub_dir, 'b', end, 60)
+                dry = candidate.run(commit=commits[end])
+                self.assertEqual(dry['features'][0]['state'], 'passed')
+                manifest['features'].append(dict(id='F2', action='第二个动作', items=['i', 'j'], checks=['false']))
+                init_batch(manifest, self.hub_dir, replace=True)
+                with self.assertRaises(deliver.Stop):
+                    candidate.land(commits[start], dry['commit'])
+                denied = self.run_item(end, commit=commits[end])
+                self.assertEqual([row['state'] for row in denied['features']], ['passed', 'failed'])
+                self.assertEqual(self.stage(), commits[start])
+
+    def test_joint_checks_require_complete_evidence_at_landing_and_current_lease(self):
+        self.joint_manifest('true')
+        old = self.claim('a')
+        _, first = self.task('a', {'greet.sh': 'echo hi\n'})
+        _, second = self.task('b', {'other.sh': 'true\n'})
+        self.run_item(commit=first, lease=old)
+        dry = Delivery(self.hub, self.hub_dir, 'b', 'j', 60, old)
+        result = dry.run(commit=second)
+        path = dry.directory / 'feature-F1.json'
+        record = json.loads(path.read_text())
+        record['records'][result['commit']]['checks'] = []
+        path.write_text(json.dumps(record))
+        with self.assertRaises(deliver.Stop):
+            dry.land(first, result['commit'])
+        self.assertEqual(self.stage(), first)
+        valid = self.claim('b')
+        self.assertEqual(self.run_item('j', commit=second, lease=old)['outcome'], 'needs_controller')
+        self.assertTrue(self.run_item('j', commit=second, lease=valid)['landed'])
+        self.assertIn('CONTROLLER_STALE', verify_batch(self.hub_dir, 'b', lease=old)['reason'])
+        self.assertEqual(verify_batch(self.hub_dir, 'b', lease=valid)['outcome'], 'done')
+
+    def test_verify_rejects_changed_stage_during_check_and_missing_scenarios(self):
+        self.init()
+        self.assertEqual(verify_batch(self.hub_dir, 'b')['outcome'], 'needs_controller')
+        self.joint_manifest('true')
+        _, first = self.task('a', {'greet.sh': 'echo hi\n'})
+        _, second = self.task('b', {'other.sh': 'true\n'})
+        self.run_item(commit=first)
+        self.run_item('j', commit=second)
+        head = self.stage()
+        _, moved = self.task('c', {'extra': 'new'}, base=head)
+        original = deliver.run_acceptance
+
+        def race(*args):
+            result = original(*args)
+            git(self.repo, 'update-ref', 'refs/heads/stage/b', moved, head)
+            return result
+
+        with mock.patch.object(deliver, 'run_acceptance', race):
+            changed = verify_batch(self.hub_dir, 'b')
+        self.assertEqual((changed['outcome'], self.stage()), ('needs_controller', moved))
         self.assertEqual(git(self.repo, 'rev-parse', 'main'), self.base)
 
     def test_landing_runs_no_repository_hooks(self):
@@ -666,6 +764,16 @@ class ManifestTest(unittest.TestCase):
     def manifest(self, top=None, **item):
         entry = {'id': 'i', 'base': 'a' * 40, 'allow': ['src/'], 'checks': ['true'], **item}
         return {'batch': 'b', 'repo': str(self.dir), 'stage': 'stage/b', 'items': [entry], **(top or {})}
+
+    def test_features_require_stable_ids_actions_known_members_and_sandboxed_commands(self):
+        valid = dict(id='F', action='打开指定页', items=['i'], checks=['true'])
+        self.assertNotIn('features', parse_manifest(self.manifest()))
+        self.assertEqual(parse_manifest(self.manifest({'features': [valid]}))['features'][0]['network'], 'none')
+        for bad in ([], [valid, dict(valid, id='f')], [dict(valid, id='../bad')], [dict(valid, items=[])],
+                    [dict(valid, items=['i', 'i'])], [dict(valid, items=['missing'])], [dict(valid, action=' ')],
+                    [dict(valid, checks=[])], [dict(valid, network='all')], [dict(valid, core=True)]):
+            with self.subTest(bad=bad), self.assertRaises(HubError):
+                parse_manifest(self.manifest({'features': bad}))
 
     def test_invalid_manifests_are_rejected(self):
         parse_manifest(self.manifest())
