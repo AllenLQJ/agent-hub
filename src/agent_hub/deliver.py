@@ -385,27 +385,35 @@ VERDICT: FAIL {commit}'''
 
 class Delivery:
     def __init__(self, client, root, batch, item_id, timeout, lease=None):
-        if not _NAME.fullmatch(batch) or not _NAME.fullmatch(item_id):
+        if (not isinstance(batch, str) or not _NAME.fullmatch(batch)
+                or item_id is not None and (not isinstance(item_id, str) or not _NAME.fullmatch(item_id))):
             raise HubError('INVALID_ARGUMENT', '批次或条目名称无效')
         self.client, self.lease = client, lease or {}
         self.directory = Path(root) / 'deliveries' / batch
-        self.state_path = self.directory / f'item-{item_id}.json'
         self.item_id = item_id
         self.features = []
         self.deadline = time.monotonic() + timeout
-        self.load()
+        if item_id is not None:
+            self.state_path = self.directory / f'item-{item_id}.json'
+            self.load()
 
     def load(self):
         try:
             self.manifest = json.loads((self.directory / 'manifest.json').read_text(encoding='utf-8'))
         except FileNotFoundError:
             raise HubError('NOT_FOUND', '批次清单不存在，请先运行 agent-hub deliver init') from None
+        if self.item_id is None:
+            self.manifest = parse_manifest(self.manifest)
+            if self.manifest['batch'] != self.directory.name:
+                _bad('清单与批次目录不一致')
         self.repo, self.stage = self.manifest['repo'], 'refs/heads/' + self.manifest['stage']
+        self.plan = plan_digest(self.manifest)
+        if self.item_id is None:
+            return  # A batch verification has no current item or candidate state.
         self.item = next((i for i in self.manifest['items'] if i['id'] == self.item_id), None)
         if self.item is None:
             raise HubError('NOT_FOUND', '清单里没有这个条目')
         self.digest = item_digest(self.manifest, self.item)
-        self.plan = plan_digest(self.manifest)
         try:
             self.state = json.loads(self.state_path.read_text(encoding='utf-8'))
         except FileNotFoundError:
@@ -742,9 +750,12 @@ class Delivery:
 
     def verify(self):
         """Explicit batch verification never changes refs or dispatches an executor."""
-        head = None
+        head = stage = None
         try:
-            expected = self.plan
+            # Release the manifest lock before waiting on stage. Landing takes them in the other order.
+            with _locked(self.directory / '.manifest.lock', self.pause):
+                self.load()
+                stage, expected = self.manifest['stage'], self.plan
             with self.lock('stage', self.repo, self.stage):
                 if self.plan != expected or not self.manifest.get('features'):
                     raise Stop('needs_controller', '清单已更改或尚未声明功能验收场景')
@@ -760,7 +771,9 @@ class Delivery:
             outcome, reason = 'done', '所有声明的功能已在当前 stage 通过联合验收'
         except Stop as stop:
             outcome, reason = stop.outcome, stop.reason
-        return dict(batch=self.manifest['batch'], stage=self.manifest['stage'], commit=head, outcome=outcome,
+        except (OSError, ValueError, HubError, subprocess.SubprocessError):
+            outcome, reason = 'needs_controller', '无法核实批次清单、分支或验收证据，请主控核对'
+        return dict(batch=self.directory.name, stage=stage, commit=head, outcome=outcome,
                     reason=reason, features=self.features)
 
     def land(self, head, commit):
@@ -851,11 +864,7 @@ class Delivery:
 
 
 def verify_batch(root, batch, timeout=14400, lease=None):
-    if not isinstance(batch, str) or not _NAME.fullmatch(batch):
-        raise HubError('INVALID_ARGUMENT', '批次名称无效')
-    path = Path(root) / 'deliveries' / batch / 'manifest.json'
-    first = json.loads(path.read_text(encoding='utf-8'))['items'][0]['id']
-    return Delivery(None, root, batch, first, timeout, lease).verify()
+    return Delivery(None, root, batch, None, timeout, lease).verify()
 
 
 def render_features(report):

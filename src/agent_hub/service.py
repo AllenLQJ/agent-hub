@@ -581,7 +581,11 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         from .activity import normalize_activity
         workspace = str(task.get('cwd') or task.get('workspace') or '')
         normalized = normalize_activity(activity, workspace, force_provenance='controller_reported')
-        return self.store.record_activity(request_id, task_id, event_id, normalized)
+        receipt = self.store.record_activity(request_id, task_id, event_id, normalized)
+        if (self.review_limits['max_pending'] and task.get('review_required')
+                and normalized.get('operation_id') == 'attention.resolved' and normalized.get('status') == 'completed'):
+            self.scheduler_wakeup.set()
+        return receipt
 
     def _reconcile_prepare(self, request_id, task_id):
         """Validate and snapshot under lock; peek idempotent receipt. No network."""

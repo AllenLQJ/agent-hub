@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from agent_hub.config import scheduler_options
 from agent_hub.dashboard_live import LiveView
@@ -107,7 +108,10 @@ class ReviewQueueTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: second in self.hub.review_waits))
         with self.hub.store.connection() as db:
             self.assertEqual(pending_development(db, {self.wid})[self.wid], {first})
-        self.hub.call('record_activity', dict(request_id='note', task_id=first, event_id='done', activity=note))
+        with self.hub.lock, mock.patch.object(self.hub.scheduler_wakeup, 'set',
+                                              wraps=self.hub.scheduler_wakeup.set) as wake:
+            self.hub.call('record_activity', dict(request_id='note', task_id=first, event_id='done', activity=note))
+            wake.assert_called_once_with()
         self.assertTrue(wait_for(lambda: self.state(second) == 'running'))
         self.hub.call('cancel_task', dict(task_id=second))
         self.assertTrue(wait_for(lambda: self.state(third) == 'running'))

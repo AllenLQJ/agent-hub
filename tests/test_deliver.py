@@ -490,6 +490,21 @@ class DeliverTest(unittest.TestCase):
         self.assertTrue(self.run_item(task_id=task, lease=lease)['landed'])
         self.assertEqual(self.stage(), commit)
 
+    def test_batch_verification_waits_for_the_manifest_and_handles_incomplete_files(self):
+        self.joint_manifest('true')
+        directory = self.hub_dir / 'deliveries/b'
+        with deliver._locked(directory / '.manifest.lock'), mock.patch.object(
+                Delivery, 'pause', side_effect=deliver.Stop('timeout', 'lock wait')):
+            result = verify_batch(self.hub_dir, 'b')
+            self.assertEqual((result['outcome'], result['commit']), ('timeout', None))
+        with mock.patch.object(deliver, 'run_acceptance', side_effect=AssertionError('invalid plan')):
+            for content in ('{', '{}', '{"items":[]}', 'null', '{"items":[{}]}'):
+                (directory / 'manifest.json').write_text(content)
+                self.assertEqual(verify_batch(self.hub_dir, 'b')['outcome'], 'needs_controller')
+            (directory / 'manifest.json').unlink()
+            self.assertEqual(verify_batch(self.hub_dir, 'b')['outcome'], 'needs_controller')
+        self.assertEqual(self.stage(), self.base)
+
     def test_verify_rejects_changed_stage_during_check_and_missing_scenarios(self):
         self.init()
         self.assertEqual(verify_batch(self.hub_dir, 'b')['outcome'], 'needs_controller')
