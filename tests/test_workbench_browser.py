@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -36,9 +37,13 @@ class Chrome:
             read = fcntl.fcntl(to_chrome[0], fcntl.F_DUPFD, 10)
             write = fcntl.fcntl(from_chrome[1], fcntl.F_DUPFD, 10)
             os.dup2(read, 3); os.dup2(write, 4)
+        args = [executable, '--headless=new', '--remote-debugging-pipe', '--user-data-dir=' + profile, '--no-first-run',
+                '--no-default-browser-check', '--disable-gpu', '--disable-extensions']
+        if sys.platform == 'darwin':
+            # A temporary Chrome profile alone does not prevent macOS Keychain prompts.
+            args.append('--use-mock-keychain')
         self.process = subprocess.Popen(
-            [executable, '--headless=new', '--remote-debugging-pipe', '--user-data-dir=' + profile, '--no-first-run',
-             '--no-default-browser-check', '--disable-gpu', '--disable-extensions', 'about:blank'],
+            [*args, 'about:blank'],
             preexec_fn=child, close_fds=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         os.close(to_chrome[0]); os.close(from_chrome[1])
         self.output, self.input = to_chrome[1], from_chrome[0]
