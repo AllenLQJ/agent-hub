@@ -34,7 +34,11 @@ def scheduler_options(root):
     shared = limits.get('shared_read_only', 'safe')
     if shared not in SHARED_READ_ONLY:
         raise HubError('INVALID_CONFIG', 'concurrency.shared_read_only 须为 safe、all 或 off')
-    return {'concurrency': global_limit, 'per_agent_concurrency': per_agent, 'shared_read_only': shared}
+    options = {'concurrency': global_limit, 'per_agent_concurrency': per_agent, 'shared_read_only': shared}
+    if 'review' in limits:
+        from .review_queue import review_options
+        options['review_limits'] = review_options(limits['review'], global_limit, per_agent)
+    return options
 
 
 # Which read-only tasks may run side by side in one directory:

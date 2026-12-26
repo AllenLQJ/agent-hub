@@ -31,7 +31,11 @@ class _QuotaSwitchNeeded(Exception):
 
 class Service(SchedulerMixin, WorkspaceIntegrityMixin):
     def __init__(self, data_dir, adapters, concurrency=DEFAULT_GLOBAL_CONCURRENCY, per_agent_concurrency=None,
-                 shared_read_only='safe', quota_manager=None):
+                 shared_read_only='safe', quota_manager=None, review_limits=None):
+        from .review_queue import review_options
+        self.review_limits = review_options({} if review_limits is None else review_limits, concurrency,
+                                            per_agent_concurrency or {})
+        self.review_waits = {}
         self.root = Path(data_dir)
         self.root.mkdir(parents=True, exist_ok=True)
         # Set by the daemon at start-up (build_info.capture): the code this process loaded.
@@ -487,7 +491,8 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
     def _tool_submit_task(self, arguments, *, _quota_switch=None, _quota_switch_info=None):
         allowed = {'request_id', 'agent', 'prompt', 'cwd', 'mode', 'timeout_seconds', 'context',
                    'acceptance', 'node_id', 'work_item_id', 'relation', 'related_task_id', 'controller',
-                   'base_ref', 'controller_id', 'controller_epoch', 'force_quota', 'reviewed_task_id'}
+                   'base_ref', 'controller_id', 'controller_epoch', 'force_quota', 'reviewed_task_id',
+                   'review_required'}
         if set(arguments) - allowed:
             raise HubError('INVALID_ARGUMENT', '不允许设置内部任务字段')
         args = dict(arguments)
@@ -506,6 +511,11 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             raise HubError('WORK_ITEM_REQUIRED',
                            '公开提交必须提供 work_item_id；请先 create_work_item，审核/返修还需 related_task_id')
         _, relation = self.work_items.require_for_submit(work_item_id, relation, related_task_id)
+        review_required = args.pop('review_required', False)
+        if type(review_required) is not bool or (review_required and relation != 'development'):
+            raise HubError('INVALID_ARGUMENT', 'review_required 须为布尔值，仅 development 可启用')
+        if review_required:
+            args['review_required'] = True  # part of the request digest only when opted in
         # Delivery re-reviews have two distinct links. The previous rejection is
         # the primary target. The implementation edge is for history only.
         if 'reviewed_task_id' in args:
@@ -1554,6 +1564,15 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             staging.write_text(json.dumps(result, ensure_ascii=False), encoding='utf-8')
             os.replace(staging, path)
             stored_result = dict(self._failure_evidence(result), path=str(path))
+            if (state == 'succeeded' and task.get('work_relation') == 'review'
+                    and task.get('mode') == 'read_only' and task.get('work_related_task_id')
+                    and not result.get('workspace_modified') and not result.get('merge_blocked')
+                    and isinstance(result.get('answer'), str)):
+                from .review_verdict import review_verdict
+                decision, _ = review_verdict(result['answer'].splitlines(), task['prompt'], formal_only=True)
+                if decision:
+                    # A scheduling receipt only. Delivery still checks workspace, family and SHA.
+                    stored_result['review_decision'] = decision
         except (OSError, ValueError, TypeError):
             # Keep the failure readable even when the results directory is full.
             # Execution uncertainty/cancellation evidence must survive this fallback.

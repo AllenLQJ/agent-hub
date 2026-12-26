@@ -61,6 +61,8 @@ uv pip install --python .venv/bin/python -e .
 
 调度器默认全局最多 10 个任务、每个执行器最多 5 个任务。可在 config.json 的 `concurrency` 中单独覆盖任一上限，例如 `{"global":10,"per_agent":{"codex":1}}`。各额度允许 1–32 的整数。修改后运行 `python -m agent_hub restart`，新后台加载新配置。同一实际工作区串行执行；例外是不会写原目录的只读任务（强制只读如 Claude `read_only`/`text_only`，或在一次性副本中运行的 Antigravity `read_only`）可以共享同一目录，且有写任务等待时不再放入新的只读任务。`concurrency.shared_read_only` 控制此行为：`safe`（默认）、`all`（仅靠提示词约束的只读也共享，如未开沙箱的 Codex `read_only`）、`off`（始终串行）。
 
+可选的审核预留和待审上限默认关闭。在 `concurrency` 中设置 `"review":{"reserve":1,"per_agent":{"antigravity":1},"max_pending":2}` 后，分别给只读审核预留一个全局位置和一个指定执行器位置。只有新派发且显式标记 `review_required=true` 的开发任务才计入同一工作项的在制上限。详见[调度与交接](docs/deliver.md#审核调度)。
+
 ```powershell
 .\.venv\Scripts\python.exe -m agent_hub status
 .\.venv\Scripts\python.exe -m agent_hub mcp

@@ -10,7 +10,7 @@ _LEGACY_VERDICT = re.compile(rf'(?:结论[：:]\s*)?({_LEGACY_LABEL})(?=$|[：:�
 _OTHER_LABEL = re.compile(rf'\b(?:{_LEGACY_LABEL})\b', re.I)
 
 
-def review_verdict(lines, prompt=None, *, commit=None):
+def review_verdict(lines, prompt=None, *, commit=None, formal_only=False):
     """Return the explicit verdict and its line index, or no verdict if evidence conflicts."""
     formal, legacy = {}, {}
     for index, raw in enumerate(lines):
@@ -37,6 +37,6 @@ def review_verdict(lines, prompt=None, *, commit=None):
             targets = set(re.findall(r'(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])', prompt or ''))
         if targets == {sha}:
             return verdict, index
-    elif len(legacy) == 1:
+    elif not formal_only and len(legacy) == 1:
         return next(iter(legacy.items()))
     return None, None

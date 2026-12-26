@@ -81,3 +81,22 @@ python -m agent_hub deliver verify <批次> [--controller-id <ID> --controller-e
 - 被测代码和验收命令在同一沙箱里，恶意代码能让测试假通过，靠 `protect` 和审核兜底。
 - 没有沙箱的执行器（Antigravity）与 Hub 同一系统用户，理论上能改状态目录，和 Hub 数据库一样靠护栏与主控核对。
 - 沙箱里不能再套 `sandbox-exec`，也不能跑 `ps`。本仓库中测试沙箱和进程管理的模块因此只能在宿主上跑：条目的 `checks` 写相关模块，全量用 `scripts/check.py` 在批末跑。
+
+## 审核调度
+
+三个参数均可独立使用，默认都是 0 或空映射，表示不启用。以下是试用配置。合并到已有的 `config.json`，不要覆盖已有执行器设置。配置由下次启动的 daemon 加载。
+
+```json
+{
+  "concurrency": {
+    "global": 10,
+    "per_agent": {"antigravity": 5},
+    "review": {"reserve": 1, "per_agent": {"antigravity": 1}, "max_pending": 2}
+  }
+}
+```
+
+- 只有 `relation=review` 且 `mode=read_only` 才能占用预留位。普通任务最多占 9 个全局位置、4 个示例执行器位置。运行中的审核会占用预留容量，不重复扣减。预留数量必须小于对应总上限，空闲预留不外借。工作区互斥、隔离和额度要求仍然有效。选择执行器时还需确认模型家族与作者不同。
+- `max_pending` 只限制同一工作项中显式声明 `review_required=true` 的新 `development`。执行中、等人工、取消中及成功待审的任务都占用名额，排队中不计。最多两个时，第三个等前两者之一退出或拿到清晰结论。审核、返工、续接、其他工作项及未声明的开发不受此上限影响。标记本身不会派发审核。
+- 成功后提交同项只读审核，`related_task_id` 指向开发任务，提示词和正式结论要绑定同一完整 SHA。有效 PASS 和 FAIL 都结束此次等待，FAIL 仍需返工。审核任务本身异常、中止、无明确结论或修改工作区不释放名额。开发失败、取消、超时会释放。主控确认无需继续审核时，可在已结束的开发任务上用 `record_activity` 登记 `kind=system`、`operation_id=attention.resolved`、`status=completed` 及处置理由。
+- 调度记号只用来计算并发。进入 stage 仍须逐项验收、检查实际审核家族并核实提交。需要继续开发但同一工作项已到上限时，先审已有产出，或把具体返工按 `rework` 关联到原任务。实时看板的队列会显示等待原因。

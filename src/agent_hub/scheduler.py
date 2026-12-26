@@ -15,6 +15,7 @@ import traceback
 from pathlib import Path
 from .models import DEFAULT_PER_AGENT_CONCURRENCY, HubError, TERMINAL, redact
 from .quota import adapter_quota_provider
+from .review_queue import ReviewCapacity, is_review
 from .store import WORKER_HELD_STATES
 from .workspaces import workspace_key
 
@@ -199,6 +200,8 @@ class SchedulerMixin:
             readers = Counter(a['workspace'] for a in self.active.values() if a.get('shared'))
             writer_waiting = set()
             queued = self.store.list({'queued'}) if len(self.active) < self.concurrency else []
+            self.review_waits = {}
+            capacity = ReviewCapacity(self, queued) if queued else None
             # Skip quarantine lookup when idle or concurrency is already full.
             quarantined = set()
             if queued and len(self.active) < self.concurrency:
@@ -236,6 +239,10 @@ class SchedulerMixin:
                         provider = adapter_quota_provider(adapter)
                         if provider in self._switching_providers:
                             continue
+                wait = capacity.wait_reason(task)
+                if wait:
+                    self.review_waits[task['id']] = wait
+                    continue
                 shared = self._shares_workspace(task)
                 if shared:
                     blocked = workspace_id in exclusive or workspace_id in writer_waiting
@@ -252,7 +259,9 @@ class SchedulerMixin:
                 # Register active before state=running so a concurrent watch pass
                 # cannot treat a task as lost in the gap before the thread exists.
                 self.active[task['id']] = dict(agent=agent, workspace=workspace_id, shared=shared,
-                                               cancel=cancel, thread=worker, launched_at=launched_at)
+                                               cancel=cancel, thread=worker, launched_at=launched_at,
+                                               review=is_review(task))
+                capacity.started(task)
                 self._watch_launched[task['id']] = launched_at
                 used_agents[agent] += 1
                 if shared:

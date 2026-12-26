@@ -99,13 +99,14 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
                 relation: str | None = None, related_task_id: str | None = None,
                 controller: str | None = None, base_ref: str | None = None,
                 controller_id: str | None = None, controller_epoch: StrictInt | None = None,
-                force_quota: StrictBool = False) -> dict:
+                force_quota: StrictBool = False, review_required: StrictBool = False) -> dict:
     """提交后台任务并立即返回 ID。同一个 request_id 和内容幂等。
 
     必须提供 work_item_id（先 create_work_item）。缺失返回 WORK_ITEM_REQUIRED，不会静默创建根任务。
     审核用 relation=review，related_task_id 指向被审任务；初审没有 Hub 任务的提交时可省略。
     复审用同一 work_item_id，related_task_id 必须指向原未通过的审核任务 ID，修复版本写入 prompt。
     返修须 relation=rework 与同一工作项内的 related_task_id。
+    review_required=true 标记需要审核的 development，启用并发配置后计入工作项待审上限，不自动派发审核。
     Claude: text_only/read_only/edit_worktree；Codex: read_only/edit_worktree；Antigravity: read_only/edit_worktree/delegate。
     Muse 仅 delegate，Hub 不保证其只读，权限由远端/客户端决定。
     插件与 command 执行器名称可由配置定义；提交前用 list_agents 检查 modes/permissions。
@@ -125,6 +126,8 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
             arguments.pop(optional_key)  # Unset: keep the request identical to older Hubs.
     if not arguments['force_quota']:
         arguments.pop('force_quota')  # Default false: omit for older Hubs.
+    if not arguments['review_required']:
+        arguments.pop('review_required')
     automatic = controller is None
     if automatic:
         arguments['controller'] = default_controller()

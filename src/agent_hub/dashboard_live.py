@@ -292,6 +292,9 @@ class LiveView:
             return '全局并发已满（%d/%d）' % (capacity['global']['used'], capacity['global']['limit'])
         if used >= limit:
             return '%s 并发已满（%d/%d）' % (agent, used, limit)
+        reason = getattr(service, 'review_waits', {}).get(task['id'])
+        if reason:
+            return reason
         try:
             from .quarantine import isolation_workspace
             key = workspace_key(isolation_workspace(service.workspaces, task))
