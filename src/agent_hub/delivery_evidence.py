@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 
+from .review_verdict import review_verdict
 from .workspaces import run_safe_git
 
 POLICY_VERSION = 2  # Changing sandbox or landing rules invalidates old authorizations.
@@ -23,12 +24,31 @@ def plan_digest(manifest):
     return digest([POLICY_VERSION, manifest])
 
 
+def checks_passed(commands, entry):
+    checks = entry.get('checks')
+    return (entry.get('passed') is True and bool(commands) and isinstance(checks, list) and len(checks) == len(commands)
+            and all(isinstance(c, dict) and c.get('command') == command
+                    and type(c.get('exit_code')) is int and c['exit_code'] == 0
+                    for c, command in zip(checks, commands)))
+
+
+def certified_verdict(review, commit):
+    """A cached verdict needs both the original full-answer decision and its matching line."""
+    if review.get('verified_sha') != commit or not review.get('task_id'):
+        return None
+    text = review.get('verdict_line') if review.get('answer_truncated') else review.get('answer')
+    if not isinstance(text, str):
+        return None
+    verdict, _ = review_verdict(text.splitlines(), commit=commit)
+    return verdict if verdict == review.get('verdict') else None
+
+
 def proven(item, fingerprint, commit, record):
     """An approved candidate alone says nothing about its presence in the stage."""
-    if record.get('digest') != fingerprint or (record.get('acceptance') or {}).get('passed') is not True:
+    if (record.get('digest') != fingerprint or record.get('commit') != commit
+            or not checks_passed(item['checks'], record.get('acceptance') or {})):
         return False
-    review = record.get('review') or {}
-    return not item['core'] or (review.get('verdict') == 'PASS' and review.get('verified_sha') == commit)
+    return not item['core'] or certified_verdict(record.get('review') or {}, commit) == 'PASS'
 
 
 def records(path):
@@ -69,7 +89,7 @@ def item_rows(directory, manifest, head):
     result = []
     for item in manifest['items']:
         ident = item['id']
-        if not NAME.fullmatch(ident):
+        if not NAME.fullmatch(ident) or type(item['core']) is not bool:
             raise ValueError('条目编号无效')
         fingerprint = item_digest(manifest, item)
         rows = records(directory / f'item-{ident}.json')
@@ -116,7 +136,8 @@ def feature_rows(directory, manifest, head, items, incoming=None):
     result = []
     for feature in manifest.get('features', []):
         ident = feature['id']
-        if not NAME.fullmatch(ident):
+        if (not NAME.fullmatch(ident) or not isinstance(feature.get('items'), list) or not feature['items']
+                or any(not NAME.fullmatch(name) for name in feature['items'])):
             raise ValueError('功能编号无效')
         inputs = {key: included.get(key) for key in feature['items']}
         missing = [key for key, sha in inputs.items() if not sha]
@@ -130,11 +151,10 @@ def feature_rows(directory, manifest, head, items, incoming=None):
         elif not current:
             state = 'stale' if last else 'unverified'
         else:
-            checks = entry.get('checks') or []
-            complete = (len(checks) == len(feature['checks']) and all(
-                c.get('command') == command and c.get('exit_code') == 0
-                for c, command in zip(checks, feature['checks'])))
-            state = 'passed' if entry.get('passed') is True and complete else 'failed'
+            state = 'passed' if checks_passed(feature['checks'], entry) else 'failed'
+        checked = head if current else last
+        proof = rows.get(checked)
+        passed = (proof.get('commit') == checked and checks_passed(feature['checks'], proof)) if proof else None
         result.append(dict(id=ident, action=feature['action'], state=state, inputs=inputs, missing=missing,
-                           checked_sha=head if current else last, target_sha=head))
+                           checked_sha=checked, checked_passed=passed, target_sha=head))
     return result

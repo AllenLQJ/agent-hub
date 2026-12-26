@@ -14,20 +14,24 @@ flowchart TD
     Rebase -->|冲突| Stop
     Rebase --> Accept["4. 在 T 的干净检出里沙箱验收"]
     Accept -->|失败或沙箱不可用| Rework(["退出码 1: 返工后换新任务重跑"])
-    Accept -->|通过, 非核心| Land
-    Accept -->|通过, 核心| Review["5. 跨家族只读审核 T"]
+    Accept -->|通过| Joint["在 T 上验收所有组件已齐备的用户动作"]
+    Joint -->|有失败| Rework
+    Joint -->|无失败, 非核心| Land
+    Joint -->|无失败, 核心| Review["5. 跨家族只读审核 T"]
     Review -->|没额度| Quota["放开 stage, 等额度恢复"]
     Quota --> Base
     Review -->|FAIL| Rework
     Review -->|结论无效| Stop
-    Review -->|PASS| Land["6. 核对 T 的记录后 update-ref --no-deref stage T B"]
-    Land --> Next(["一页结论, 退出码 0"])
+    Review -->|PASS| Land["6. 核对清单和 T 的证据, 验租后 update-ref --no-deref stage T B"]
+    Land -->|租约过期或分支变化| Stop
+    Land -->|成功| Next(["本条目已合入, 退出码 0"])
 ```
 
 ## 设计选择
 
 - **记录按提交号存**（`agent_hub.deliver.Delivery.proven`）：接到新 stage 头后提交号变了，必须重新验收和送审；清单条目变了，旧记录失效。
-- **合入不运行仓库代码**（`agent_hub.deliver.Delivery.land`）：只重读磁盘上的记录，再用带旧值的 `update-ref` 快进。
+- **合入不运行仓库代码**（`agent_hub.deliver.Delivery.land`）。先重读验收和审核记录。有关联的 Hub 任务或工作项时，在数据库短事务中核对租约并用带旧值的 `update-ref` 快进。
+- **用户动作单独验收**。尚未齐备的组件可以先进入集成分支。若清单声明了 `features`，批末用 `deliver verify` 在最新分支头重验。缺少任一场景的组成条目或当前版本通过证据时，不能宣布联合验收通过。
 - **接合提交可重现**（`agent_hub.deliver.rebase_onto`）：作者、时间、说明都取自候选，中断后重跑得到同一个 SHA，因此能找到自己的记录。
 - **先存请求再派审核**（`agent_hub.deliver.Delivery.dispatch_review`）：重放使用同一请求键和同样参数，由 Hub 返回原任务。
 - **串行**：读 stage 头到合入之间持有文件锁，所以通过终审的提交不会再变基；等额度时放开。

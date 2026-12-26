@@ -23,8 +23,8 @@ from pathlib import Path
 
 from .client import Client, wait_for_quota, wait_for_tasks
 from .config import data_dir, private_dir
-from .delivery_evidence import (NAME as _NAME, SHA as _SHA, feature_rows, item_digest, item_rows,
-                                plan_digest, proven, records, stage_head)
+from .delivery_evidence import (NAME as _NAME, SHA as _SHA, certified_verdict, checks_passed,
+                                digest, feature_rows, item_digest, item_rows, plan_digest, proven, records, stage_head)
 from .models import HubError, redact
 from .quota import is_quota_error_text
 from .review_verdict import review_verdict
@@ -494,19 +494,31 @@ class Delivery:
         """Landing evidence for exactly this commit under the current manifest entry."""
         return proven(self.item, self.digest, commit, record)
 
-    def prepare(self, candidate):
-        """(stage head, commit to land, already landed)."""
-        if run_safe_git(self.repo, 'symbolic-ref', '-q', self.stage).returncode == 0:
-            raise Stop('needs_controller', 'stage 是符号引用')
+    def check_stage(self):
+        if run_safe_git(self.repo, 'symbolic-ref', '-q', self.stage).returncode != 1:
+            raise Stop('needs_controller', 'stage 是符号引用或无法核实')
         if f'branch {self.stage}\0' in _git(self.repo, 'worktree', 'list', '--porcelain', '-z'):
             raise Stop('needs_controller', 'stage 正被某个工作区检出，请先移走再合入')
+
+    def prepare(self, candidate):
+        """(stage head, commit to land, already landed)."""
+        self.check_stage()
         head = _resolve(self.repo, self.stage)
         if head is None:
             raise Stop('needs_controller', 'stage 分支不存在')
         source = candidate['commit']
+        legacy = digest([1, self.repo, self.stage, self.item])
         for commit, record in self.state['records'].items():
-            if record['source'] == source and self.proven(commit, record) and _is_ancestor(self.repo, commit, head):
+            if record['source'] != source:
+                continue
+            if self.proven(commit, record) and _is_ancestor(self.repo, commit, head):
                 return head, commit, True
+            if record.get('digest') == legacy:
+                if _is_ancestor(self.repo, commit, head):
+                    raise Stop('needs_controller', '旧版交付已在 stage，请核对历史提交，未重复合入')
+                review = record.get('review') or {}
+                if review.get('request') and not review.get('verdict'):
+                    raise Stop('needs_controller', '旧版审核尚无结论，请核实原请求，未重复派审')
         # Other items may have landed between freezing the manifest and dispatching this one: what the
         # candidate already shares with the stage is not its own change.
         fork = run_safe_git(self.repo, 'merge-base', head, source).stdout.strip()
@@ -522,14 +534,14 @@ class Delivery:
         record = self.state['records'].get(target)
         if (record is None or record['digest'] != self.digest or record['authors'] != candidate['authors']
                 or record.get('task_id') != candidate.get('task_id') or record.get('base') != head):
-            self.state['records'][target] = dict(digest=self.digest, source=source, base=head, paths=paths,
+            self.state['records'][target] = dict(digest=self.digest, source=source, commit=target, base=head, paths=paths,
                                                  authors=candidate['authors'], task_id=candidate.get('task_id'))
             self.save()
         return head, target, False
 
     def accept(self, commit):
         record = self.state['records'][commit]
-        if not (record.get('acceptance') or {}).get('passed'):
+        if not checks_passed(self.item['checks'], record.get('acceptance') or {}):
             record['acceptance'] = run_acceptance(self.repo, commit, self.item,
                                                   self.directory / f'{self.item_id}-{commit[:12]}.log', self.deadline)
             self.save()
@@ -575,8 +587,8 @@ class Delivery:
             for sha, entry in reversed(records):
                 old = entry['review']
                 target = old.get('task_id')
-                if (not target or target in settled or target in targets or old.get('verdict') != 'FAIL'
-                        or old.get('verified_sha') != sha or ancestor not in {target, entry.get('task_id')}):
+                if (not target or target in settled or target in targets or ancestor not in {target, entry.get('task_id')}
+                        or certified_verdict(old, sha) != 'FAIL'):
                     continue
                 if old.get('answer_truncated'):
                     raise Stop('needs_controller', '旧审核内容过长，请主控核对完整结论并安排复审')
@@ -664,24 +676,28 @@ class Delivery:
             if is_quota_error_text(errors):
                 return None
             raise Stop('needs_controller', f'审核任务 {review["task_id"]} 状态为 {result.get("state")}，重跑会重新派发')
-        verdict, _ = review_verdict(answer.splitlines(), review['request']['prompt'], commit=commit)
+        lines = answer.splitlines()
+        verdict, index = review_verdict(lines, review['request']['prompt'], commit=commit)
         tree = Path(review['request']['cwd'])
-        untouched = (not result.get('workspace_modified') and _resolve(tree, 'HEAD') == commit
+        untouched = (not result.get('workspace_modified') and not result.get('merge_blocked')
+                     and _resolve(tree, 'HEAD') == commit
                      and not _tree_state(tree, tree.parent / f'{commit}.git'))
-        ran_as = self.task_family(self.client.call('get_task', {'task_id': review['task_id']}),
-                                  self.client.call('list_agents', {'verbose': True}))
+        reviewer = self.client.call('get_task', {'task_id': review['task_id']})
+        ran_as = self.task_family(reviewer, self.client.call('list_agents', {'verbose': True}))
         independent = ran_as and ran_as not in {*record['authors'], *self.item['authors']}
-        valid = verdict is not None and untouched and independent
+        valid = verdict is not None and untouched and independent and not reviewer.get('workspace_quarantined')
         clean = redact(answer)
         review.update(verdict=verdict if valid else 'INCONCLUSIVE', verified_sha=commit if valid else None,
                       answer=clean[-6000:], answer_truncated=len(clean) > 6000)
+        if valid and review['answer_truncated']:
+            review['verdict_line'] = lines[index].strip().strip(' \t*`')
         self.save()
         self.drop_review_checkout(tree)
         return self.check_verdict(review, commit)
 
     @staticmethod
     def check_verdict(review, commit):
-        if review.get('verified_sha') != commit:
+        if not certified_verdict(review, commit):
             raise Stop('needs_controller', '审核证据缺失、冲突、与提交不符或未通过独立性检查')
         if review['verdict'] == 'PASS':
             return True
@@ -712,13 +728,15 @@ class Delivery:
             entries = records(path)
             entries.pop(commit, None)
             entries[commit] = dict(evidence, commit=commit, digest=self.plan, inputs=row['inputs'])
+            task_id = self.state['records'][commit].get('task_id') if incoming else None
             try:
                 with Verification.landing_fence(self.directory.parent.parent / 'tasks.db',
-                                                self.manifest['work_item_id'], None, **self.lease):
+                                                self.manifest['work_item_id'], task_id, **self.lease):
                     _write_json(path, {'records': entries})
             except HubError as error:
                 raise Stop('needs_controller', f'{error.code} {error}') from error
-            row.update(state='passed' if evidence['passed'] else 'failed', checked_sha=commit)
+            row.update(state='passed' if evidence['passed'] else 'failed', checked_sha=commit,
+                       checked_passed=evidence['passed'])
             if not evidence['passed']:
                 raise Stop('failed', f'功能 {ident} 联合验收失败，{evidence["reason"]}。日志 {log}')
 
@@ -753,9 +771,12 @@ class Delivery:
             if (self.plan != plan or not record or record.get('base') != head
                     or not self.proven(commit, record)):
                 raise Stop('needs_controller', f'{commit[:12]} 没有通过的验收（或审核）记录，拒绝合入')
+            expected = self.features
             self.features = self.inspect_features(commit, incoming=True)
-            if any(row['state'] not in {'passed', 'incomplete'} for row in self.features):
+            if ((expected and self.features != expected)
+                    or any(row['state'] not in {'passed', 'incomplete'} for row in self.features)):
                 raise Stop('needs_controller', '缺少当前候选的功能验收证据，拒绝合入')
+            self.check_stage()
             try:
                 with Verification.landing_fence(self.directory.parent.parent / 'tasks.db',
                                                 self.manifest['work_item_id'], record.get('task_id'), **self.lease):
@@ -841,6 +862,7 @@ def render_features(report):
     labels = {'passed': '已通过', 'failed': '未通过', 'incomplete': '待齐备',
               'unverified': '尚未验收', 'stale': '须重验'}
     return [f'功能 {row["id"]}  {row["action"]}  {labels[row["state"]]}  验收提交 {row["checked_sha"] or "无"}'
+            + ('（该次未通过）' if row.get('checked_passed') is False and row['state'] != 'failed' else '')
             + ('  缺少 ' + ', '.join(row['missing']) if row['missing'] else '')
             for row in report.get('features', [])]
 

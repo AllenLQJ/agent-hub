@@ -26,6 +26,25 @@ def is_review(task):
     return task.get('work_relation') == 'review' and task.get('mode') == 'read_only'
 
 
+def controller_resolutions(db, task_ids):
+    """Only a completed controller note after the event can settle an alert or release capacity."""
+    ids = list(task_ids)
+    notes = {}
+    for start in range(0, len(ids), 400):
+        chunk = ids[start:start + 400]
+        marks = ','.join('?' for _ in chunk)
+        for ident, text, title in db.execute(f"""
+            SELECT e.task_id, json_extract(e.data,'$.text'), json_extract(e.data,'$.title')
+            FROM events e JOIN tasks t ON t.id=e.task_id
+            WHERE e.task_id IN ({marks}) AND e.kind='activity' AND e.timestamp >= t.updated
+              AND json_extract(e.data,'$.provenance')='controller_reported'
+              AND json_extract(e.data,'$.operation_id')='attention.resolved'
+              AND json_extract(e.data,'$.status')='completed' ORDER BY e.seq
+        """, chunk):
+            notes[ident] = text or title or '已处理'
+    return notes
+
+
 def pending_development(db, work_items):
     """Count marked in-flight candidates and successful work without a definitive review.
 
@@ -63,18 +82,8 @@ def pending_development(db, work_items):
             elif row['state'] == 'succeeded' and decisions.get((wid, ident), 0) <= row['updated']:
                 pending[wid].add(ident)
                 waiting[ident] = wid
-        targets = list(waiting)
-        for offset in range(0, len(targets), 400):
-            chunk = targets[offset:offset + 400]
-            marks = ','.join('?' for _ in chunk)
-            for row in db.execute(f"""
-                SELECT e.task_id FROM events e JOIN tasks t ON t.id=e.task_id
-                WHERE e.task_id IN ({marks}) AND e.kind='activity' AND e.timestamp >= t.updated
-                  AND json_extract(e.data, '$.operation_id')='attention.resolved'
-                  AND json_extract(e.data, '$.status')='completed'
-                  AND json_extract(e.data, '$.provenance')='controller_reported'
-            """, chunk):
-                pending[waiting[row['task_id']]].discard(row['task_id'])
+        for ident in controller_resolutions(db, waiting):
+            pending[waiting[ident]].discard(ident)
     return pending
 
 

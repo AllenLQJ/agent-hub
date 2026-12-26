@@ -14,6 +14,7 @@ from collections import Counter
 
 from .dashboard import _text, review_verdict, scoped_reviews
 from .models import DEFAULT_PER_AGENT_CONCURRENCY
+from .review_queue import controller_resolutions
 from .workspaces import run_safe_git, workspace_key
 
 ACTIVE = ('queued', 'running', 'cancelling', 'waiting_for_user')
@@ -26,9 +27,6 @@ OUTCOME_CACHE = 500
 STEP_LIMIT = 6
 DIFF_TTL = 10.0
 _PRIORITY = re.compile(r'\bP([01])\b')
-# A controller closes an attention item it handled without a follow-up task (accepted a
-# finding, merged after checking a block) with record_activity(kind=system, operation_id=this).
-RESOLVED_OPERATION = 'attention.resolved'
 # Deployment of c9e3eda on MBP, 2026-12-24 23:02:51 Asia/Shanghai.
 EXPLICIT_REVIEW_SINCE = 1798124571
 _RECHECK = re.compile(r'复审|复核|复查|重新审核|\bre-review\b', re.I)
@@ -318,25 +316,9 @@ class LiveView:
 
     def _resolutions(self, ids):
         """Latest controller-registered resolution note per task (activity operation_id=attention.resolved)."""
-        found = {}
-        ids = list(ids)
         with self.store.connection() as db:
-            for start in range(0, len(ids), 500):
-                chunk = ids[start:start + 500]
-                rows = db.execute(
-                    "SELECT task_id, data FROM events WHERE kind = 'activity' AND task_id IN (%s) "
-                    "AND json_extract(data, '$.operation_id') = ? "
-                    "AND json_extract(data, '$.provenance') = 'controller_reported' ORDER BY seq"
-                    % ','.join('?' * len(chunk)), (*chunk, RESOLVED_OPERATION)).fetchall()
-                for task_id, data in rows:
-                    try:
-                        activity = json.loads(data)
-                    except (TypeError, ValueError):
-                        continue
-                    if isinstance(activity, dict):
-                        note = _text(activity.get('text') or activity.get('title') or '').strip()
-                        found[task_id] = _clip(note, 200) or '已处理'
-        return found
+            notes = controller_resolutions(db, ids)
+        return {ident: _clip(_text(note).strip(), 200) or '已处理' for ident, note in notes.items()}
 
     def _legacy_rereviews(self, classified, passed, notes):
         """Infer only unambiguous old review pairs. Never write task links or verdicts."""

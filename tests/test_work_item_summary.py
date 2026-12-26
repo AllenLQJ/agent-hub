@@ -129,7 +129,7 @@ class SummaryTest(unittest.TestCase):
                         items=[dict(id='i', base=base, allow=['a'], checks=['true'])])
         init_batch(manifest, self.hub.root)
         self.assertEqual(self.read()['totals']['uncovered_items'], 1)
-        manifest['features'] = [dict(id='F1', action='open /Users/private token=SECRET',
+        manifest['features'] = [dict(id='F1', action='open\x1b[2J /Users/private token=SECRET',
                                      items=['i'], checks=['test "$(cat a)" = new # DO_NOT_PRINT'])]
         init_batch(manifest, self.hub.root, replace=True)
         self.assertEqual(self.read()['rows'][1]['missing'], ['i'])
@@ -138,6 +138,10 @@ class SummaryTest(unittest.TestCase):
         with patch('agent_hub.deliver.run_acceptance', side_effect=AssertionError('must not execute')):
             page = self.read()
         self.assertEqual((page['next_action'], page['totals']['passed_features']), ('confirm', 1))
+        self.assertEqual(page['rows'][1]['items'], ['i'])
+        self.assertTrue(page['rows'][1]['checked_passed'])
+        self.assertNotIn('\x1b', render_handoff(self.hub, self.wid))
+        self.assertIn('联合验收通过', render_handoff(self.hub, self.wid))
         self.assertEqual((page['rows'][1]['checked_sha'], page['rows'][2]['landed_sha']), (head, head))
         for forbidden in ('DO_NOT_PRINT', 'SECRET', '/Users/private', str(self.root)):
             self.assertNotIn(forbidden, str(page))

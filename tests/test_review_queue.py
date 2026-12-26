@@ -102,6 +102,8 @@ class ReviewQueueTest(unittest.TestCase):
         self.finish(first)
         note = dict(kind='system', operation_id='attention.resolved', status='completed', title='已处置')
         self.hub.store.event(first, 'activity', dict(note, provenance='executor_reported'))
+        self.hub.call('record_activity', dict(request_id='early', task_id=first, event_id='working',
+                                               activity=dict(note, status='started')))
         self.assertTrue(wait_for(lambda: second in self.hub.review_waits))
         with self.hub.store.connection() as db:
             self.assertEqual(pending_development(db, {self.wid})[self.wid], {first})

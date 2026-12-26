@@ -7,7 +7,7 @@ from collections import Counter
 from .dashboard import _text, review_task_ids
 from .delivery_evidence import NAME, digest, feature_rows, item_rows, stage_head
 from .models import HubError, TERMINAL
-from .review_queue import pending_development
+from .review_queue import controller_resolutions, pending_development
 from .review_verdict import review_verdict
 
 PAGE_BYTES = 28 * 1024
@@ -23,10 +23,19 @@ ACTIONS = {
     'verify': '在当前 stage 运行 deliver verify',
     'confirm': '核对当前提交的全量验证和独立终审',
 }
+LABELS = {
+    'waiting_for_user': '等待人工介入', 'execution_failed': '执行异常', 'merge_blocked': '合并被阻断',
+    'review_failed': '审核未通过', 'review_inconclusive': '审核结论待核对', 'verification_required': '验收待处理',
+    'queued': '排队中', 'running': '执行中', 'cancelling': '取消中', 'awaiting_review': '待审核',
+    'passed': '联合验收通过', 'incomplete': '组件未齐', 'unverified': '尚未联合验收', 'stale': '须重验',
+    'pending': '待交付', 'failed': '验收未通过', 'rejected': '审核未通过', 'inconclusive': '结论待核对',
+    'approved': '待集成', 'landed': '已集成',
+}
 
 
 def _plain(value, limit):
-    return ' '.join(_text(value).split())[:limit]
+    printable = ''.join(c if c.isprintable() else ' ' for c in _text(value))
+    return ' '.join(printable.split())[:limit]
 
 
 def _task_rows(store, wid):
@@ -56,21 +65,11 @@ def _task_rows(store, wid):
         ids = {r['id'] for r in raw}
         reviews = review_task_ids((r['id'], r['parent'], r['relation']) for r in raw)
         pending = pending_development(db, {wid})[wid]
-        settled = set()
+        settled = controller_resolutions(db, ids)
         verdicts, explicit = {}, {}
-        for start in range(0, len(raw), 400):
-            group = [r['id'] for r in raw[start:start + 400]]
-            marks = ','.join('?' for _ in group)
-            settled.update(r[0] for r in db.execute(f"""
-                SELECT e.task_id FROM events e JOIN tasks t ON t.id=e.task_id
-                WHERE e.task_id IN ({marks}) AND e.kind='activity' AND e.timestamp >= t.updated
-                  AND json_extract(e.data,'$.provenance')='controller_reported'
-                  AND json_extract(e.data,'$.operation_id')='attention.resolved'
-                  AND json_extract(e.data,'$.status')='completed'
-            """, group))
-            group = [ident for ident in group if ident in reviews]
-            if not group:
-                continue
+        review_ids = sorted(reviews)
+        for start in range(0, len(review_ids), 400):
+            group = review_ids[start:start + 400]
             marks = ','.join('?' for _ in group)
             for item in db.execute(f"SELECT * FROM tasks WHERE id IN ({marks}) AND state='succeeded'", group):
                 task = store.decode(item)
@@ -136,9 +135,11 @@ def _batch_rows(directory, manifest, task_ids):
     rows = [dict(kind='batch', batch=batch, stage_sha=head, state='observed')]
     for feature in features:
         missing = feature['missing']
+        members = list(feature['inputs'])
         rows.append(dict(kind='feature', batch=batch, id=feature['id'], action=_plain(feature['action'], 240),
                          state=feature['state'], checked_sha=feature['checked_sha'], target_sha=head,
-                         missing_count=len(missing), missing=missing[:10]))
+                         checked_passed=feature['checked_passed'],
+                         item_count=len(members), items=members[:20], missing_count=len(missing), missing=missing[:10]))
     for item in items:
         for key in ('task_id', 'review_task_id'):
             if item.get(key) not in task_ids:
@@ -256,12 +257,18 @@ def render_handoff(client, wid):
             if row['kind'] == 'task':
                 if row.get('attention') or row.get('awaiting_review') or row['state'] not in TERMINAL:
                     reason = row.get('attention') or ('awaiting_review' if row.get('awaiting_review') else row['state'])
-                    lines.append(f'{reason}  {row["task_id"]}  {row["agent"]}')
+                    lines.append(f'{LABELS.get(reason, reason)}  {row["task_id"]}  {row["agent"]}')
             elif row['kind'] == 'batch':
                 lines.append(f'批次 {row["batch"]}  stage {row.get("stage_sha") or "未确认"}')
             else:
                 label = row.get('action') or ('缺少联合场景' if row.get('covered') is False else '')
-                lines.append(f'  {row["id"]}  {label}  {row["state"]}  验收提交 {row.get("checked_sha") or "无"}')
+                parts = [row['id'], label, LABELS.get(row['state'], row['state'])]
+                if row.get('missing'):
+                    parts.append('缺少 ' + ', '.join(row['missing']) + (' 等' if row['missing_count'] > 10 else ''))
+                parts.append('验收提交 ' + (row.get('checked_sha') or '无'))
+                if row.get('checked_passed') is False and row['state'] != 'failed':
+                    parts.append('该次未通过')
+                lines.append('  ' + '  '.join(part for part in parts if part))
         if not page['next_cursor']:
             return '\n'.join(lines)
         args['cursor'] = page['next_cursor']

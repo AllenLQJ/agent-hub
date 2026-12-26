@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
 from unittest import mock
 
@@ -439,6 +439,11 @@ class DeliverTest(unittest.TestCase):
                 result = self.run_item(end, commit=commits[end])
                 self.assertEqual((result['outcome'], result['features'][0]['state'], self.stage()),
                                  ('failed', 'failed', commits[start]))
+                observed = self.run_item(start, commit=commits[start])
+                history = observed['features'][0]
+                self.assertEqual((history['state'], history['checked_sha'], history['checked_passed']),
+                                 ('incomplete', result['commit'], False))
+                self.assertIn('该次未通过', render(observed))
                 manifest['features'][0]['checks'] = ['true']
                 init_batch(manifest, self.hub_dir, replace=True)
                 candidate = Delivery(self.hub, self.hub_dir, 'b', end, 60)
@@ -472,6 +477,18 @@ class DeliverTest(unittest.TestCase):
         self.assertTrue(self.run_item('j', commit=second, lease=valid)['landed'])
         self.assertIn('CONTROLLER_STALE', verify_batch(self.hub_dir, 'b', lease=old)['reason'])
         self.assertEqual(verify_batch(self.hub_dir, 'b', lease=valid)['outcome'], 'done')
+
+    def test_task_lease_also_fences_joint_check_when_noncore_manifest_omits_owner(self):
+        manifest = self.manifest()
+        manifest.pop('work_item_id')
+        manifest['features'] = [dict(id='F', action='问候', items=['i'], checks=['true'])]
+        init_batch(manifest, self.hub_dir)
+        task, commit = self.task('a', {'greet.sh': 'echo hi\n'})
+        old, lease = self.claim('a'), self.claim('b')
+        self.assertIn('CONTROLLER_STALE', self.run_item(task_id=task, lease=old)['reason'])
+        self.assertFalse((self.hub_dir / 'deliveries/b/feature-F.json').exists())
+        self.assertTrue(self.run_item(task_id=task, lease=lease)['landed'])
+        self.assertEqual(self.stage(), commit)
 
     def test_verify_rejects_changed_stage_during_check_and_missing_scenarios(self):
         self.init()
@@ -649,7 +666,7 @@ class DeliverTest(unittest.TestCase):
             if args[:3] == ('update-ref', '--no-deref', 'refs/heads/stage/b'):
                 claims.append(pool.submit(claim))
                 self.assertTrue(started.wait(5))
-                with self.assertRaises(TimeoutError):
+                with self.assertRaises(FutureTimeout):
                     claims[0].result(timeout=.25)
             return real(repo, *args, **kwargs)
 
@@ -701,11 +718,53 @@ class DeliverTest(unittest.TestCase):
         task, commit = self.task('a', {'greet.sh': 'echo hi\n'})
         delivery = Delivery(self.hub, self.hub_dir, 'b', 'i', 60)
         delivery.run(task_id=task)
-        delivery.state['records'][commit]['review'] = dict(verdict='PASS', task_id='old',
+        delivery.state['records'][commit]['review'] = dict(verdict='PASS', task_id='old', verified_sha=commit,
                                                           answer=f'VERDICT: FAIL\nVERDICT: PASS {commit}')
         delivery.save()
         self.assertEqual(self.run_item(task_id=task)['outcome'], 'needs_controller')
         self.assertEqual(self.stage(), self.base)
+
+    def test_upgrade_never_reuses_old_authority_or_duplicates_uncertain_reviews(self):
+        self.init(core=True, reviewers=['codex'])
+        task, commit = self.task('a', {'greet.sh': 'echo hi\n'})
+        delivery = Delivery(self.hub, self.hub_dir, 'b', 'i', 60)
+        self.assertEqual(delivery.run(task_id=task)['outcome'], 'done')
+        record = delivery.state['records'][commit]
+        record['digest'] = deliver.digest([1, delivery.repo, delivery.stage, delivery.item])
+        request = record['review']['request']
+        old_key = f'deliver:b:i:{commit[:12]}:{record["digest"][:8]}:codex:1'
+        self.hub.submitted.pop(request['request_id'])
+        request['request_id'] = old_key
+        self.hub.submitted[old_key] = (request, record['review']['task_id'])
+        for key in ('task_id', 'commit'):
+            record.pop(key)
+        for key in ('verdict', 'verified_sha'):
+            record['review'].pop(key)
+        delivery.save()
+        self.assertIn('未重复派审', self.run_item(task_id=task)['reason'])
+        record['review'].update(verdict='PASS', answer=f'VERDICT: FAIL\nVERDICT: PASS {commit}')
+        delivery.save()
+        git(self.repo, 'update-ref', 'refs/heads/stage/b', commit, self.base)
+        self.assertIn('未重复合入', self.run_item(task_id=task)['reason'])
+        self.assertEqual(self.hub.dispatches, 1)
+        git(self.repo, 'update-ref', 'refs/heads/stage/b', self.base, commit)
+        self.hub.answers = ['VERDICT: FAIL {commit}']
+        self.assertEqual(self.run_item(task_id=task)['outcome'], 'failed')
+        self.assertEqual((self.hub.dispatches, self.stage()), (2, self.base))
+
+    def test_long_valid_answer_and_changed_stage_checkout_are_rechecked_at_land(self):
+        self.init(core=True, reviewers=['codex'])
+        self.hub.answers = ['VERDICT: PASS {commit}\n' + 'x' * 7000]
+        task, commit = self.task('a', {'greet.sh': 'echo hi\n'})
+        delivery = Delivery(self.hub, self.hub_dir, 'b', 'i', 60)
+        self.assertEqual(delivery.run(task_id=task)['outcome'], 'done')
+        git(self.repo, 'worktree', 'add', '-q', str(self.root / 'later'), 'stage/b')
+        with self.assertRaises(deliver.Stop):
+            delivery.land(self.base, commit)
+        self.assertEqual(self.stage(), self.base)
+        git(self.repo, 'worktree', 'remove', str(self.root / 'later'))
+        self.assertTrue(self.run_item(task_id=task)['landed'])
+        self.assertEqual(self.hub.dispatches, 1)
 
     def test_rechecks_only_explicit_ancestors_and_replays_resolution_receipts(self):
         self.init(core=True, reviewers=['codex'])

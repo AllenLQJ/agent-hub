@@ -60,7 +60,7 @@ python -m agent_hub deliver verify <批次> [--controller-id <ID> --controller-e
 ## 规则
 
 - **接管后阻止旧主控落地。** 对绑定工作项或 Hub 任务的条目，最终更新引用与 `claim_controller` 在同一个现有 `tasks.db` 上互斥。不要复制交付记录到另一套 Hub。接管先完成时，旧进程收到 `CONTROLLER_STALE`，新主控用新的租约重跑即可。数据库不可用、归属冲突或租约缺失时不落地。没有绑定工作项、任务和租约的本地 `--commit` 无需数据库。
-- **审核判定。** 在裁剪回复前逐行检查正式结论。出现残缺、错版或矛盾的正式行时停下交给主控，即使另有一行正确的 PASS。历史看板的简写标签不能给交付授权。升级后旧策略记录不能用于新落地，已经合入的历史提交依据实际分支复核。
+- **审核判定。** 在裁剪回复前逐行检查正式结论。出现残缺、错版或矛盾的正式行时停下交给主控，即使另有一行正确的 PASS。历史看板的简写标签不能给交付授权。旧版已合入的历史提交或尚无结论的审核由主控核实，避免重复合入或派发。旧版已完成但还没合入的候选须按新规则重新验收和送审。
 - **返工复审。** 用同一工作项的 `rework`、续接或切换任务交付修订。只回溯本条目相同清单下明确关联的祖先。复审的 `related_task_id` 指向最近的旧失败，`reviewed_task_id` 同时标记修订任务。提示逐条列出原失败，核实新提交、审核独立性和检出完整性后，交付命令逐条追加幂等的 `attention.resolved` 回执。跨项、兄弟任务、未列入本次复审的失败不自动关闭。直接交付 `--commit` 没有返工任务谱系，需要主控显式复审。
 
 - **只认提交号**：验收和审核记录按 40 位 SHA 存，并绑定条目内容的摘要。合入时只看记录，不运行仓库代码和 hook；没有通过的记录、SHA 不符、清单变过，都拒绝。
@@ -111,6 +111,7 @@ python -m agent_hub rpc get_work_item_summary --arguments '{"work_item_id":"<工
 本机 MCP 也提供 `get_work_item_summary(work_item_id, cursor=None, limit=50)`。原有 `get_work_item(task_id=...)` 仍只看一条任务链。摘要不会接管、派发、运行验收或修改分支。命令行的 `handoff` 自动读完分页，聚焦待办和验收清单。RPC 和 MCP 返回全体成员、汇总数量和建议动作。
 
 - 先看 `totals`。执行成功、审核结论、条目进入 stage、用户动作联合验收分开统计。不能用任务成功数推断交付完成。`controller_epoch` 仅供核对，不是接管凭据。
-- `rows` 先列待处理、待审任务，再列本机交付证据和其他任务。`kind` 为 `task`、`batch`、`item` 或 `feature`。功能的 `target_sha` 是当前集成头，`checked_sha` 是实际检查版本。`missing` 列前十个缺少的组件，`missing_count` 给总数。`uncovered_items` 统计没有任何功能覆盖的条目。没有可归属的交付清单时只报告可核实的任务事实。
+- `rows` 先列待处理、待审任务，再列本机交付证据和其他任务。`kind` 为 `task`、`batch`、`item` 或 `feature`。功能的 `target_sha` 是当前集成头，`checked_sha` 和 `checked_passed` 说明实际检查版本及其结果。候选失败时，当前分支可能仍缺组件。判断当前版本以 `state` 为准。
+- 功能行的 `items` 最多列 20 个组件，`missing` 最多列 10 个缺失组件，`item_count` 和 `missing_count` 分别给总数。`uncovered_items` 统计没有任何功能覆盖的条目。没有可归属的交付清单时只报告可核实的任务事实。
 - 每页最多 100 行。把 `next_cursor` 作为下一页的 `cursor`，直到为空。收到 `SUMMARY_CHANGED` 要从第一页重读。摘要不附任务正文、回复、命令输出或文件路径。详细结论用 `get_result` 查，重放前按 `get_events` 翻页核实完整请求。
 - 若显示 `unavailable` 或缺少证据，先核对本机仓库与交付目录。未能归属工作项的损坏清单不会出现在摘要中。摘要不会替代全量验证和终审。此接口未加入 SSH 转发白名单。
