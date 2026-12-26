@@ -53,6 +53,45 @@ class WorkItemProtocolTests(unittest.TestCase):
             mode='read_only', work_item_id=other))
         self.assertEqual(self.service.work_items.membership(lone['id'])['work_item_id'], other)
 
+    def test_delivery_recheck_links_implementation_but_waits_for_controller_receipt(self):
+        from agent_hub.dashboard import Dashboard
+        from agent_hub.dashboard_chains import DashboardChains
+        from agent_hub.dashboard_live import LiveView
+
+        wid = ensure_work_item(self.service)
+        args = dict(agent='fake', cwd=str(self.root), mode='read_only', work_item_id=wid)
+
+        def submit(key, role, parent, **extra):
+            return self.service.call('submit_task', dict(args, request_id=key, prompt=key, relation=role,
+                                                          related_task_id=parent, **extra))['id']
+
+        dev = submit('a', 'development', None)
+        original = submit('b', 'review', dev)
+        fix = submit('c', 'rework', dev)
+        self.service.store.finish(original, 'succeeded', {'answer': 'FAIL'})
+        for role, target, subject in [('review', dev, fix), ('review', original, dev),
+                                      ('review', original, 'missing'), ('rework', original, fix)]:
+            with self.assertRaises(HubError):
+                submit('invalid', role, target, reviewed_task_id=subject)
+        other = ensure_work_item(self.service, 'other')
+        elsewhere = self.service.call('submit_task', dict(args, work_item_id=other, request_id='other-dev',
+                                                           prompt='other'))['id']
+        other_fix = self.service.call('submit_task', dict(args, work_item_id=other, request_id='other-fix',
+                                                           prompt='fix', relation='rework',
+                                                           related_task_id=elsewhere))['id']
+        with self.assertRaises(HubError):
+            submit('cross', 'review', original, reviewed_task_id=other_fix)
+        again = submit('d', 'review', original, reviewed_task_id=fix)
+        self.service.store.finish(again, 'succeeded', {'answer': 'PASS'})
+        data = DashboardChains(Dashboard(self.service)).detail(dev)
+        self.assertEqual({e['source'] for e in data['edges'] if e['target'] == again}, {original, fix})
+        live = LiveView(self.service)
+        self.assertIn(original, [t['id'] for t in live.snapshot()['attention']])
+        self.service.call('record_activity', dict(request_id='note', task_id=original, event_id='one',
+                                                  activity=dict(kind='system', status='completed',
+                                                                operation_id='attention.resolved', title='已核对')))
+        self.assertNotIn(original, [t['id'] for t in live.snapshot()['attention']])
+
     def test_review_may_omit_related_task_but_rework_may_not(self):
         # A review of a commit no Hub task produced (e.g. the controller's own code) has nothing to point at.
         wid = ensure_work_item(self.service, 'wi-bad-rev')

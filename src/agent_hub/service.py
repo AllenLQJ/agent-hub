@@ -487,7 +487,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
     def _tool_submit_task(self, arguments, *, _quota_switch=None, _quota_switch_info=None):
         allowed = {'request_id', 'agent', 'prompt', 'cwd', 'mode', 'timeout_seconds', 'context',
                    'acceptance', 'node_id', 'work_item_id', 'relation', 'related_task_id', 'controller',
-                   'base_ref', 'controller_id', 'controller_epoch', 'force_quota'}
+                   'base_ref', 'controller_id', 'controller_epoch', 'force_quota', 'reviewed_task_id'}
         if set(arguments) - allowed:
             raise HubError('INVALID_ARGUMENT', '不允许设置内部任务字段')
         args = dict(arguments)
@@ -506,6 +506,17 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             raise HubError('WORK_ITEM_REQUIRED',
                            '公开提交必须提供 work_item_id；请先 create_work_item，审核/返修还需 related_task_id')
         _, relation = self.work_items.require_for_submit(work_item_id, relation, related_task_id)
+        # Delivery re-reviews have two distinct links. The previous rejection is
+        # the primary target. The implementation edge is for history only.
+        if 'reviewed_task_id' in args:
+            subject = args['reviewed_task_id']
+            original = self.work_items.membership(related_task_id) if related_task_id else None
+            fix = self.work_items.membership(subject) if isinstance(subject, str) and subject else None
+            if (relation != 'review' or args.get('mode') != 'read_only'
+                    or not original or original['relation'] != 'review'
+                    or not fix or fix['work_item_id'] != work_item_id
+                    or fix['relation'] not in {'rework', 'continuation', 'switch'}):
+                raise HubError('INVALID_ARGUMENT', '复审须关联同一工作项的原审核和修订任务')
         if args.get('acceptance') is None:
             inherited = self.work_items.acceptance_for_dispatch(work_item_id, relation)
             if inherited is not None:

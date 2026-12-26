@@ -485,7 +485,9 @@ class LiveView:
                 if verdict in _REJECTED:
                     reason = '审核未通过'
                 # A continuation/switch points to its parent, not an explicit re-review target.
+                # Delivery re-reviews close via a controller receipt only after checkout and family checks.
                 elif (state == 'succeeded' and verdict == 'PASS' and task.get('work_relation') == 'review'
+                      and not task.get('reviewed_task_id')
                       and task.get('work_item_id') and task.get('work_related_task_id')):
                     target = (task['work_item_id'], task['work_related_task_id'])
                     if target not in passed or task['created'] > passed[target]['created']:

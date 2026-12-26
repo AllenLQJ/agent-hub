@@ -81,6 +81,7 @@ class DashboardChains:
                 json_extract(data,'$.controller') AS controller,
                 json_extract(data,'$.parent_id') AS parent_id,
                 json_extract(data,'$.work_relation') AS work_relation,
+                json_extract(data,'$.reviewed_task_id') AS reviewed_task_id,
                 CASE WHEN json_extract(data,'$.resume_session') THEN 1
                      WHEN length(json_extract(data,'$.resume_session')) > 0 THEN 1 ELSE 0 END AS resumed,
                 ((? = '' OR id LIKE ? ESCAPE '\\' OR json_extract(data,'$.prompt') LIKE ? ESCAPE '\\')
@@ -132,6 +133,10 @@ class DashboardChains:
                 edges.append(dict(source=related, target=task_id, kind=kind))
                 neighbors[related].add(task_id)
                 neighbors[task_id].add(related)
+            fix = tasks[task_id]['reviewed_task_id']
+            if (kind == 'review' and isinstance(fix, str) and fix in task_work
+                    and task_work[fix]['work_item_id'] == member['work_item_id']):
+                edges.append(dict(source=fix, target=task_id, kind=kind))
             # A star preserves component membership without a quadratic clique.
             # These grouping links are not displayed as fabricated graph edges.
             representative = representatives.setdefault(member['work_item_id'], task_id)

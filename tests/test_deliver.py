@@ -46,6 +46,7 @@ class FakeHub:
         self.answers = ['VERDICT: PASS {commit}']
         self.stale = False
         self.review_model = 'gpt-6'
+        self.receipts = {}
 
     def add_task(self, task_id, repo, workspace, **extra):
         self.tasks[task_id] = {'task': {
@@ -56,6 +57,10 @@ class FakeHub:
     def call(self, tool, arguments, timeout=None):
         if tool == 'list_agents':
             return AGENTS
+        if tool == 'record_activity':
+            existing = self.receipts.setdefault(arguments['request_id'], arguments)
+            assert existing == arguments
+            return {'ok': True}
         if tool == 'submit_task':
             if self.stale:
                 raise HubError('CONTROLLER_STALE', 'stale')
@@ -128,7 +133,7 @@ class DeliverTest(unittest.TestCase):
         for path, text in files.items():
             self.write(workspace, path, text)
         commit = self.commit(workspace, name)
-        self.hub.add_task(task_id, self.repo, workspace)
+        self.hub.add_task(task_id, self.repo, workspace, work_item_id=self.wid, work_relation='development')
         return task_id, commit
 
     def manifest(self, **item):
@@ -602,6 +607,52 @@ class DeliverTest(unittest.TestCase):
                                                           answer=f'VERDICT: FAIL\nVERDICT: PASS {commit}')
         delivery.save()
         self.assertEqual(self.run_item(task_id=task)['outcome'], 'needs_controller')
+        self.assertEqual(self.stage(), self.base)
+
+    def test_rechecks_only_explicit_ancestors_and_replays_resolution_receipts(self):
+        self.init(core=True, reviewers=['codex'])
+        self.hub.answers = ['P1 first\nVERDICT: FAIL {commit}', 'P1 sibling\nVERDICT: FAIL {commit}',
+                            'P1 second\nVERDICT: FAIL {commit}', 'VERDICT: PASS {commit}']
+        first, sibling, second, fixed = [
+            self.task(name, {'greet.sh': f'echo hi # {name}\n'})[0] for name in ('a', 'b', 'c', 'd')]
+        for task, parent in ((second, first), (fixed, second)):
+            self.hub.tasks[task]['task'].update(work_relation='rework', work_related_task_id=parent)
+        for task in (first, sibling, second):
+            self.assertEqual(self.run_item(task_id=task)['outcome'], 'failed')
+        self.assertFalse(self.hub.receipts)
+        rpc = self.hub.call
+
+        def lose_response(tool, args, **kwargs):
+            result = rpc(tool, args, **kwargs)
+            if tool == 'record_activity':
+                raise OSError('lost response')
+            return result
+
+        with mock.patch.object(self.hub, 'call', lose_response):
+            self.assertEqual(self.run_item(task_id=fixed)['outcome'], 'needs_controller')
+        self.assertEqual((self.stage(), len(self.hub.receipts)), (self.base, 1))
+        final = self.run_item(task_id=fixed)
+        self.assertEqual((final['landed'], self.hub.dispatches, len(self.hub.receipts)), (True, 4, 2))
+        request = list(self.hub.submitted.values())[-1][0]
+        self.assertEqual((request['related_task_id'], request['reviewed_task_id']), ('review3', fixed))
+        self.assertIn('P1 first', request['prompt'])
+        self.assertIn('P1 second', request['prompt'])
+        self.assertNotIn('P1 sibling', request['prompt'])
+        self.assertEqual({a['task_id'] for a in self.hub.receipts.values()}, {'review1', 'review3'})
+        for a in self.hub.receipts.values():
+            self.assertEqual(a['activity']['operation_id'], 'attention.resolved')
+            self.assertIn(final['commit'], a['activity']['text'])
+
+    def test_invalid_recheck_does_not_resolve_failures(self):
+        self.init(core=True, reviewers=['codex'])
+        self.hub.answers = ['VERDICT: FAIL {commit}', 'VERDICT: PASS {commit}']
+        old, _ = self.task('a', {'greet.sh': 'echo hi\n'})
+        self.assertEqual(self.run_item(task_id=old)['outcome'], 'failed')
+        fix, _ = self.task('b', {'greet.sh': 'echo hi # change\n'})
+        self.hub.tasks[fix]['task'].update(work_relation='continuation', parent_id=old)
+        self.hub.review_model = 'gemini'
+        self.assertEqual(self.run_item(task_id=fix)['outcome'], 'needs_controller')
+        self.assertFalse(self.hub.receipts)
         self.assertEqual(self.stage(), self.base)
 
 
