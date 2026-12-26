@@ -159,6 +159,12 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                                     quota = dict(quota, switchable=True)
                         agents[name]['quota'] = quota
             return agents if verbose else {name: self._compact_diagnosis(info) for name, info in agents.items()}
+        if tool == 'get_work_item_summary':
+            from .work_item_summary import summary
+            if (not isinstance(arguments, dict) or 'work_item_id' not in arguments
+                    or set(arguments) - {'work_item_id', 'cursor', 'limit'}):
+                raise HubError('INVALID_ARGUMENT', 'get_work_item_summary 参数不正确')
+            return summary(self, **arguments)
         # Pure SQLite snapshot reads: they do not need the scheduler/submit lock.
         if tool == 'get_work_item':
             if (not isinstance(arguments, dict)

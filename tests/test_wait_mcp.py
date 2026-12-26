@@ -36,6 +36,8 @@ class WaitMCPTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIn('get_artifact', tools)
                         self.assertIn('context', tools['submit_task'].inputSchema['properties'])
                         self.assertIn('work_item_id', tools['submit_task'].inputSchema['properties'])
+                        self.assertIn('review_required', tools['submit_task'].inputSchema['properties'])
+                        self.assertTrue(tools['get_work_item_summary'].annotations.readOnlyHint)
                         caps = json.loads((await session.call_tool('get_capabilities', {})).content[0].text)
                         self.assertEqual(caps['contract_version'], '1.0')
                         missing = json.loads((await session.call_tool('get_artifact', {'artifact_id': 'missing'})).content[0].text)
@@ -48,6 +50,9 @@ class WaitMCPTests(unittest.IsolatedAsyncioTestCase):
                             agent='fake', prompt='wait', cwd=td, mode='read_only',
                             work_item_id=work_item['work_item_id']))
                         task = json.loads(created.content[0].text)
+                        handoff = await session.call_tool('get_work_item_summary',
+                                                          dict(work_item_id=work_item['work_item_id']))
+                        self.assertEqual(json.loads(handoff.content[0].text)['rows'][0]['task_id'], task['id'])
                         waiting = asyncio.create_task(session.call_tool('wait_for_task',
                             dict(task_id=task['id'], timeout_seconds=1)))
                         await asyncio.sleep(.15)

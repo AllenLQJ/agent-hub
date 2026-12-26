@@ -8,6 +8,8 @@
 - **批次清单**（写进第一条 checkpoint，批准后锁定，改范围、预算或验收标准就暂停）：批次 ID、仓库、基线完整 SHA、目标、非目标、允许和禁止改动的路径、受保护路径（验证脚本、批准时锁定的验收测试、CI、hooks 配置、依赖锁文件）、条目（ID、前置依赖、风险档、可观察的通过条件）、批末必跑项、预算（时限、最大派发次数；返工上限按 `SKILL.md` 硬规则 5）。
 - **开工前**：基线干净、相关检查能跑、必跑套件存在。已有失败单独列出，分不清新旧失败就停。
 - **建暂存分支**：`git branch stage/<batch> <基线SHA>`。
+- **组合验收**。多个条目共同实现用户动作时，在 `features` 冻结编号、动作、涉及的条目和联合命令。组件可先进入集成分支。尚未齐备的功能不能算通过。
+- **审核容量**。启用待审上限时给核心开发传 `review_required=true`。预留合格的只读审核执行器，先处理已完成的候选。返工用 `rework` 或续接，保留与原任务的明确关系。
 
 ## 单条目循环
 
@@ -44,6 +46,7 @@
 ## checkpoint 与恢复
 
 - **写法**：`record_activity(task_id=<批次根任务>, activity={"kind": "system", "title": "batch-checkpoint:<item>:<stage>", "text": <JSON>}, controller_id=..., controller_epoch=...)`。JSON 含：请求键、完整请求参数、任务 ID、模型家族、B/C、证据、返工次数、已用和预留预算、下一步。
+- **只读交接**。在本机先读 `get_work_item_summary(work_item_id=...)` 或 `python -m agent_hub handoff <工作项 ID>`，核对全项成员、待审、旧失败、缺失场景、实际集成提交和当前 stage。摘要不能代替检查点里的原始请求。
 - **先查后派**：新会话先用 `get_events(task_id=<批次根任务>, after_seq=0, limit=200)` 按 `next_seq` 翻页至 `events` 为空，筛选 `data.title` 以 `batch-checkpoint:` 开头的 activity 事件读出全部 checkpoint（不用 `get_work_item(include_events=true)`，因其每个 attempt 只带最新 20 条事件，易被工具事件挤掉早先的 checkpoint），再查任务状态。有结果就复用；只有意图没有结果，就按 checkpoint 里的**原样参数**重放同一请求键（Hub 已受理则返回原任务，等于对账）。禁止改参数或换键；遇到 `REQUEST_CONFLICT` 就停。（Hub 的幂等摘要包含 prompt 全文，措辞一变就冲突。）
 - **接管**：确认旧会话已关闭 → `claim_controller(task_id=<work_item_id>, ...)` 取得新 epoch → 核对 stage 头等于最新 checkpoint 记录的值。旧主控的 epoch 失效后，无论是 `submit_task` 派发新任务还是 `record_activity` 等写入都会被 Hub 拒绝（`CONTROLLER_STALE`）；同一 `request_id` 且内容相同的重放仍直接返回原任务用于对账。
 - **结果不明**：保留原任务 ID，只查证，不重发。仅实现 `reconcile` 的适配器可用 `reconcile_task`，内置 Muse 和 SSH Remote 须人工核对。
@@ -64,6 +67,8 @@
 缺测试；stage 被外部改动；结果不明；超预算（派发前按最坏情况预留，查不到用量不能按零算）；需要用户拍板（受保护路径、新依赖）；剩下的条目都在等用户；等额度超过批次时限。**真实越界**（误推送、改 `main`、越界写、凭据暴露）立即停批并报告。
 
 ## 批末
+
+若声明了 `features`，运行 `deliver verify <批次> --controller-id … --controller-epoch …`，要求所有场景在当前 stage 通过。分支头前移后重验。未声明时按批次清单手工核实组合动作。
 
 冻结 F = stage 头，核对每个通过项都在 `基线..F` 的提交链上。`python scripts/check.py F` 跑全量（用例数不为零、必跑项无跳过、跑完检出干净），适用时补实测验收。报告按条目列：SHA、实际差异、验证命令与结果、审核结论、消耗、未完成项。快进 `main`、推送、重启服务、清理一次向用户问清，按授权范围执行。
 

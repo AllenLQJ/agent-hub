@@ -32,6 +32,8 @@ Before the first dispatch of a session, call `list_agents` for availability, mod
 - `workspace_modified` means the directory changed during a read-only run. Nothing was reverted; check those paths.
 - `succeeded` means the executor finished, not that the work or the review passed. Read the answer.
 - `get_work_item` omits event bodies and `get_events` pages stop at about 32 KB; carry `next_seq` forward. Do not pull either in full unless you need the detail.
+- On a local Hub, `get_work_item_summary(work_item_id=...)` reads the entire work item across attempts. Start with `totals`, `recommendation` and the first rows. Follow `next_cursor` as `cursor` until null. On `SUMMARY_CHANGED`, start over. It neither takes a lease nor runs checks.
+- When a review backlog limit is configured, mark new core development with `review_required=true`. Dispatch the read-only review separately after development finishes. This flag never approves or sends a review.
 
 ### 5. Pin the SHA, check, review
 - Executors commit on `hub/<task_id>` and report the SHA. Verify it against the branch tip, then read the diff.

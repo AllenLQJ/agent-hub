@@ -100,3 +100,17 @@ python -m agent_hub deliver verify <批次> [--controller-id <ID> --controller-e
 - `max_pending` 只限制同一工作项中显式声明 `review_required=true` 的新 `development`。执行中、等人工、取消中及成功待审的任务都占用名额，排队中不计。最多两个时，第三个等前两者之一退出或拿到清晰结论。审核、返工、续接、其他工作项及未声明的开发不受此上限影响。标记本身不会派发审核。
 - 成功后提交同项只读审核，`related_task_id` 指向开发任务，提示词和正式结论要绑定同一完整 SHA。有效 PASS 和 FAIL 都结束此次等待，FAIL 仍需返工。审核任务本身异常、中止、无明确结论或修改工作区不释放名额。开发失败、取消、超时会释放。主控确认无需继续审核时，可在已结束的开发任务上用 `record_activity` 登记 `kind=system`、`operation_id=attention.resolved`、`status=completed` 及处置理由。
 - 调度记号只用来计算并发。进入 stage 仍须逐项验收、检查实际审核家族并核实提交。需要继续开发但同一工作项已到上限时，先审已有产出，或把具体返工按 `rework` 关联到原任务。实时看板的队列会显示等待原因。
+
+## 接管前只读查看工作项
+
+```bash
+python -m agent_hub handoff <工作项 ID>
+python -m agent_hub rpc get_work_item_summary --arguments '{"work_item_id":"<工作项 ID>","limit":50}'
+```
+
+本机 MCP 也提供 `get_work_item_summary(work_item_id, cursor=None, limit=50)`。原有 `get_work_item(task_id=...)` 仍只看一条任务链。摘要不会接管、派发、运行验收或修改分支。命令行的 `handoff` 自动读完分页，聚焦待办和验收清单。RPC 和 MCP 返回全体成员、汇总数量和建议动作。
+
+- 先看 `totals`。执行成功、审核结论、条目进入 stage、用户动作联合验收分开统计。不能用任务成功数推断交付完成。`controller_epoch` 仅供核对，不是接管凭据。
+- `rows` 先列待处理、待审任务，再列本机交付证据和其他任务。`kind` 为 `task`、`batch`、`item` 或 `feature`。功能的 `target_sha` 是当前集成头，`checked_sha` 是实际检查版本。`missing` 列前十个缺少的组件，`missing_count` 给总数。`uncovered_items` 统计没有任何功能覆盖的条目。没有可归属的交付清单时只报告可核实的任务事实。
+- 每页最多 100 行。把 `next_cursor` 作为下一页的 `cursor`，直到为空。收到 `SUMMARY_CHANGED` 要从第一页重读。摘要不附任务正文、回复、命令输出或文件路径。详细结论用 `get_result` 查，重放前按 `get_events` 翻页核实完整请求。
+- 若显示 `unavailable` 或缺少证据，先核对本机仓库与交付目录。未能归属工作项的损坏清单不会出现在摘要中。摘要不会替代全量验证和终审。此接口未加入 SSH 转发白名单。

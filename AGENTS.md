@@ -13,7 +13,7 @@
 - `src/agent_hub/workspace_integrity.py`：分支引用完整性校验（基线快照比对、`ref_integrity` 与 `merge_blocked`）
 - `src/agent_hub/gateway.py`：HubGateway v1 协议契约、参数校验、脱敏与结果投影
 - `src/agent_hub/daemon.py`：后台守护进程管理（PID/锁、启动/停止/状态、自动拉起）
-- `src/agent_hub/mcp_server.py`：MCP stdio 服务端（唯一允许 `import mcp` 的模块，20 个工具与 `StrictInt` 校验）
+- `src/agent_hub/mcp_server.py`：MCP stdio 服务端（唯一允许 `import mcp` 的模块，21 个工具与 `StrictInt` 校验）
 - `src/agent_hub/client.py`：本地/SSH RPC 客户端与 CLI 命令分发（`src/agent_hub/__main__.py` 入口）
 - `src/agent_hub/adapters/`：执行器适配器（`codex`、`claude`、`antigravity`、`muse`、`remote`、`command` 等）
 - `src/agent_hub/dashboard.py`、`src/agent_hub/dashboard_http.py`、`src/agent_hub/dashboard_live.py`、`src/agent_hub/dashboard_chains.py`、`src/agent_hub/dashboard_timeline.py`：本机只读看板后端与 HTTP API（静态资源在 `src/agent_hub/dashboard_static/`）

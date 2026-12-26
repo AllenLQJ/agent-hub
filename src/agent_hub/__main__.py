@@ -8,7 +8,7 @@ from pathlib import Path
 
 TOOLS = ('list_nodes', 'transfer_artifact', 'list_agents', 'create_work_item', 'submit_task', 'get_task',
          'get_events', 'wait_for_task', 'get_result', 'continue_task', 'resume_task', 'cancel_task',
-         'verify_task', 'get_work_item', 'record_verification',
+         'verify_task', 'get_work_item', 'get_work_item_summary', 'record_verification',
          'claim_controller', 'switch_executor', 'record_external_verification',
          'record_activity', 'link_task', 'reconcile_task')
 
@@ -69,7 +69,7 @@ def main():
         from .deliver import main as deliver
         raise SystemExit(deliver(sys.argv[2:]))
     parser = argparse.ArgumentParser(description='Local Agent Hub')
-    parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'restart', 'rpc', 'show', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine', 'wait', 'wait-quota', 'deliver'],
+    parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'restart', 'rpc', 'show', 'handoff', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine', 'wait', 'wait-quota', 'deliver'],
                         help='deliver：批次条目的沙箱验收、送审与合入，用法见 agent-hub deliver -h')
     parser.add_argument('tool', nargs='*', metavar='TARGET',
                         help='rpc 工具名；show/clear-quarantine 的目标；wait 的一个或多个 task_id，wait-quota 的一个或多个执行器或额度池（空格或逗号分隔）')
@@ -93,7 +93,7 @@ def main():
     parser.add_argument('--remote-platform', choices=['posix', 'darwin', 'linux', 'windows'])
     parser.add_argument('--remote-shell', choices=['posix', 'cmd', 'powershell'])
     args = parser.parse_args()
-    if args.command in {'rpc', 'show', 'clear-quarantine'} and len(args.tool) > 1:
+    if args.command in {'rpc', 'show', 'handoff', 'clear-quarantine'} and len(args.tool) > 1:
         parser.error(f'{args.command} 只接受一个目标参数')
     target = args.tool[0] if args.tool else None
     wait_ids = list(dict.fromkeys(part for arg in args.tool for part in arg.split(',') if part)) if args.command in {'wait', 'wait-quota'} else []
@@ -103,6 +103,8 @@ def main():
         parser.error('未知 RPC 工具')
     if args.command == 'show' and not target:
         parser.error('show 需要 task_id')
+    if args.command == 'handoff' and not target:
+        parser.error('handoff 需要 work_item_id')
     if args.command == 'prune' and args.older_than is None:
         parser.error('prune 需要 --older-than 天数')
     if args.command != 'dashboard' and (args.controller is not None or args.history or args.print_url or args.orca):
@@ -123,7 +125,7 @@ def main():
         parser.error('--apply 只用于 prune / clear-quarantine')
     if args.vacuum and not args.apply:
         parser.error('--vacuum 需要 --apply')
-    if args.command not in {'rpc', 'show', 'clear-quarantine', 'wait', 'wait-quota'} and args.tool:
+    if args.command not in {'rpc', 'show', 'handoff', 'clear-quarantine', 'wait', 'wait-quota'} and args.tool:
         parser.error('只有 rpc 接受工具名称')
     if args.ssh_host and (args.command not in {'mcp', 'status', 'rpc', 'show', 'wait'} or not args.remote_python or not args.remote_data_dir):
         parser.error('SSH 仅支持 mcp/status/rpc/show/wait，需 remote-python 和 remote-data-dir')
@@ -241,6 +243,10 @@ def main():
                                          ensure_ascii=False))
                         raise SystemExit(1) from None
                     return
+            if args.command == 'handoff':
+                from .work_item_summary import render_handoff
+                print(render_handoff(client, target))
+                return
             result = (open_dashboard(client, label or None, args.history, args.print_url) if args.command == 'dashboard' else
                       client.stop(drain=args.drain, timeout_seconds=args.timeout) if args.command == 'stop' else
                       client.restart(args.timeout) if args.command == 'restart' else

@@ -337,6 +337,16 @@ def get_work_item(task_id: str, include_events: bool = False) -> dict:
     return invoke('get_work_item', {'task_id': task_id, 'include_events': include_events})
 
 
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+def get_work_item_summary(work_item_id: str, cursor: str | None = None, limit: StrictInt = 50) -> dict:
+    """按工作项 ID 只读汇总各任务链、待办、审核和实际集成验收。不会接管、派发或运行检查。
+
+    先看 totals、recommendation 和 rows，再携带 next_cursor 继续，直到为空。若返回 SUMMARY_CHANGED
+    则从第一页重读。需要任务详情时用 get_work_item 或 get_result。执行成功不能代替验收通过。
+    """
+    return invoke('get_work_item_summary', {'work_item_id': work_item_id, 'cursor': cursor, 'limit': limit})
+
+
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def claim_controller(request_id: str, task_id: str, controller_id: str) -> dict:
     """取得或接管主控租约，返回递增 controller_epoch；相同 request_id 返回原租约收据。

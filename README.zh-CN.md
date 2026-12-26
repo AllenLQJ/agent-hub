@@ -8,7 +8,7 @@ Agent Hub 于 [2026 年 10 月 9 日开始设计和开发](https://github.com/Al
 
 在 Orca 工作区运行 `agent-hub dashboard --orca` 打开或复用实时看板。安装[本机快捷入口](docs/dashboard.md#orca-launcher)后可直接运行 `agent-hub`。
 
-**Python 3.10+ · Windows / macOS · 服务版本 0.3.1 · 20 个 MCP 工具**
+**Python 3.10+ · Windows / macOS · 服务版本 0.3.1 · 21 个 MCP 工具**
 
 **通用接入：**[执行器插件与命令桥接](docs/executor-plugins.md) 支持不修改 Hub 核心接入新 AI 工具。插件安装在 Hub 环境中；账号、机器配置、任务和日志保存在各设备独立的数据目录。提供可独立安装的示例包及 macOS 契约测试 CI，覆盖 Python 3.10 和 3.12。
 
@@ -62,6 +62,8 @@ uv pip install --python .venv/bin/python -e .
 调度器默认全局最多 10 个任务、每个执行器最多 5 个任务。可在 config.json 的 `concurrency` 中单独覆盖任一上限，例如 `{"global":10,"per_agent":{"codex":1}}`。各额度允许 1–32 的整数。修改后运行 `python -m agent_hub restart`，新后台加载新配置。同一实际工作区串行执行；例外是不会写原目录的只读任务（强制只读如 Claude `read_only`/`text_only`，或在一次性副本中运行的 Antigravity `read_only`）可以共享同一目录，且有写任务等待时不再放入新的只读任务。`concurrency.shared_read_only` 控制此行为：`safe`（默认）、`all`（仅靠提示词约束的只读也共享，如未开沙箱的 Codex `read_only`）、`off`（始终串行）。
 
 可选的审核预留和待审上限默认关闭。在 `concurrency` 中设置 `"review":{"reserve":1,"per_agent":{"antigravity":1},"max_pending":2}` 后，分别给只读审核预留一个全局位置和一个指定执行器位置。只有新派发且显式标记 `review_required=true` 的开发任务才计入同一工作项的在制上限。详见[调度与交接](docs/deliver.md#审核调度)。
+
+接管前可运行 `python -m agent_hub handoff <工作项 ID>`，或调用本机 MCP 的 `get_work_item_summary` 查看所有任务链、未解决审核、功能验收和下一个动作。只读查询不会接管。单链详情仍用 `get_work_item(task_id=...)`。批量交付支持[功能清单与当前头重验](docs/deliver.md#按用户动作联合验收)。
 
 ```powershell
 .\.venv\Scripts\python.exe -m agent_hub status

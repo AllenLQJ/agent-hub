@@ -8,7 +8,7 @@ Agent Hub development began with the [initial design on October 9, 2026](https:/
 
 In an Orca workspace, run `agent-hub dashboard --orca` to open or reuse the live dashboard. The [optional local launcher](docs/dashboard.md#orca-launcher) also supports `agent-hub` without arguments.
 
-**Python 3.10+ · Windows / macOS · Service version 0.3.1 · 20 MCP tools**
+**Python 3.10+ · Windows / macOS · Service version 0.3.1 · 21 MCP tools**
 
 **Portable extensions:** [Executor plugins and command bridges](docs/executor-plugins.md) connect new AI tools without editing Hub core. Install plugins into the Hub environment; keep credentials, machine configuration and task state in each device's private data directory. Includes an independently installable example and macOS contract CI on Python 3.10 and 3.12.
 
@@ -66,6 +66,8 @@ Configure `%USERPROFILE%\.agent-hub\config.json` using [config.example.json](con
 The scheduler defaults to 10 total tasks and 5 per executor. Override either limit in `concurrency`, for example `{"concurrency":{"global":10,"per_agent":{"codex":1}}}`. Limits accept integers from 1 to 32. Tasks sharing the same actual workspace run serially, except read-only tasks that cannot write the original directory (enforced read-only such as Claude `read_only`/`text_only`, or Antigravity `read_only`, which runs in a disposable copy): those share it, and a waiting writer keeps new readers out. `concurrency.shared_read_only` sets this: `safe` (default), `all` (also prompt-only read-only, e.g. Codex `read_only` without a sandbox), or `off` (always serial). Apply changes with `python -m agent_hub restart`; the new daemon loads the new configuration.
 
 Optional review reservations are off by default. Add `"review":{"reserve":1,"per_agent":{"antigravity":1},"max_pending":2}` inside `concurrency` to reserve one global slot and one executor slot for read-only reviews. The per-work-item limit applies only to development tasks submitted with `review_required=true`. See the [batch delivery guide](docs/deliver.md).
+
+Run `python -m agent_hub handoff <work_item_id>` or call the local `get_work_item_summary` MCP tool to inspect all task chains, unresolved reviews and SHA-bound feature checks before taking over. Existing `get_work_item(task_id=...)` callers still receive a single attempt chain. Use `python -m agent_hub deliver verify <batch>` to recheck declared scenarios on the current stage head.
 
 ```powershell
 .\.venv\Scripts\python.exe -m agent_hub status

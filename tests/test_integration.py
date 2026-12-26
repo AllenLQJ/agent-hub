@@ -62,7 +62,8 @@ class IntegrationTests(unittest.TestCase):
                 async with ClientSession(reader, writer) as session:
                     await session.initialize()
                     names = {t.name for t in (await session.list_tools()).tools}
-                    self.assertEqual(len(names), 20)
+                    self.assertEqual(len(names), 21)
+                    self.assertIn('get_work_item_summary', names)
                     self.assertIn('list_nodes', names)
                     self.assertIn('claim_controller', names)
                     self.assertIn('switch_executor', names)
