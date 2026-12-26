@@ -4,11 +4,12 @@ import json
 import os
 import stat
 import re
+import sqlite3
 import threading
 import time
 import uuid
 import weakref
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path, PureWindowsPath
 from .models import HubError
 
@@ -888,7 +889,8 @@ class Verification:
         return any(c['kind'] == 'sha256' and c.get('expected', '').lower() == digest
                    and c['path'] == path for c in task['acceptance']['criteria'])
 
-    def _task_chain_db(self, db, task_id):
+    @staticmethod
+    def _task_chain_db(db, task_id):
         row = db.execute('SELECT id, data FROM tasks WHERE id=?', (task_id,)).fetchone()
         if not row:
             raise HubError('TASK_NOT_FOUND', '任务不存在')
@@ -916,9 +918,10 @@ class Verification:
         with self.store.connection() as db:
             return self._root_id_db(db, task_id)
 
-    def _work_item_id_db(self, db, task_id, chain=None):
+    @classmethod
+    def _work_item_id_db(cls, db, task_id, chain=None):
         if chain is None:
-            chain = self._task_chain_db(db, task_id)
+            chain = cls._task_chain_db(db, task_id)
         tids = [tid for tid, _ in chain]
         member_wids = set()
         for offset in range(0, len(tids), 400):
@@ -1073,6 +1076,43 @@ class Verification:
     def work_item_controller(self, work_item_id):
         with self.store.connection() as db:
             return self._work_item_controller_db(db, work_item_id)
+
+    @classmethod
+    @contextmanager
+    def landing_fence(cls, database, work_item_id, task_id, controller_id=None, controller_epoch=None):
+        """Serialize the local ref CAS with claim(), even when they run in separate processes.
+
+        Open the existing database only. Never initialize a missing store as an unclaimed one.
+        No RPC, checks, network or review waits may occur inside this short transaction.
+        """
+        if work_item_id is None and not task_id and controller_id is None and controller_epoch is None:
+            yield  # Pure local --commit, with no Hub binding.
+            return
+        try:
+            uri = Path(database).resolve().as_uri() + '?mode=rw'
+            with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute('BEGIN IMMEDIATE')
+                legacy = None
+                if task_id:
+                    chain = cls._task_chain_db(db, task_id)
+                    owner = cls._work_item_id_db(db, task_id, chain)
+                    if owner and work_item_id and owner != work_item_id:
+                        raise HubError('WORK_ITEM_CONFLICT', '候选任务与批次清单不属于同一工作项')
+                    work_item_id = owner or work_item_id
+                    legacy = db.execute('SELECT controller_id,epoch FROM controllers WHERE root_task_id=?',
+                                        (chain[-1][0],)).fetchone()
+                lease = None
+                if work_item_id is not None:
+                    if not db.execute('SELECT 1 FROM work_items WHERE id=?', (work_item_id,)).fetchone():
+                        raise HubError('WORK_ITEM_NOT_FOUND', '批次工作项不存在')
+                    lease = cls._work_item_controller_db(db, work_item_id)
+                if not (lease or legacy) and (controller_id is not None or controller_epoch is not None):
+                    raise HubError('CONTROLLER_STALE', '无法核实当前主控租约，请重新接管')
+                cls._validate_lease(lease or legacy, controller_id, controller_epoch)
+                yield  # close releases the transaction, including on exceptions
+        except sqlite3.Error as error:
+            raise HubError('CONTROLLER_UNAVAILABLE', '无法锁定工作项数据库，未确认主控租约') from error
 
     def check_work_item_controller_db(self, db, work_item_id, controller_id=None, controller_epoch=None):
         if not isinstance(work_item_id, str) or not work_item_id:

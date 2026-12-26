@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -13,6 +14,9 @@ from agent_hub import deliver
 from agent_hub.deliver import Delivery, init_batch, parse_manifest, render
 from agent_hub.models import HubError
 from agent_hub.seatbelt import seatbelt_available, sensitive_read_conflict
+from agent_hub.store import Store
+from agent_hub.verification import Verification
+from agent_hub.work_items import WorkItems
 
 ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 AGENTS = {
@@ -89,6 +93,10 @@ class DeliverTest(unittest.TestCase):
         self.root = Path(os.path.realpath(tmp.name))
         self.hub_dir, self.repo = self.root / 'hub', self.root / 'repo'
         self.hub_dir.mkdir(mode=0o700)
+        store = Store(self.hub_dir / 'tasks.db')
+        self.verification = Verification(store, None)
+        self.items = WorkItems(store)
+        self.wid = self.items.create('create')['work_item_id']
         self.repo.mkdir()
         git(self.repo, 'init', '-q', '-b', 'main')
         self.write(self.repo, 'greet.sh', 'echo hello\n')
@@ -114,7 +122,7 @@ class DeliverTest(unittest.TestCase):
         return git(repo, 'rev-parse', 'HEAD')
 
     def task(self, name, files, base=None):
-        task_id = (name.encode().hex() * 32)[:32]
+        task_id = self.items.store.create('dev-' + name, {'work_item_id': self.wid})['id']
         workspace = self.root / ('ws-' + name)
         git(self.repo, 'worktree', 'add', '-q', '-b', 'hub/' + task_id, str(workspace), base or self.base)
         for path, text in files.items():
@@ -125,15 +133,19 @@ class DeliverTest(unittest.TestCase):
 
     def manifest(self, **item):
         entry = {'id': 'i', 'base': self.base, 'allow': ['greet.sh'], 'checks': ['sh check.sh hi'], **item}
-        return {'batch': 'b', 'repo': str(self.repo), 'stage': 'stage/b', 'work_item_id': 'w', 'items': [entry]}
+        return {'batch': 'b', 'repo': str(self.repo), 'stage': 'stage/b', 'work_item_id': self.wid, 'items': [entry]}
 
     def init(self, *others, replace=False, **item):
         manifest = self.manifest(**item)
         manifest['items'] += others
         init_batch(manifest, self.hub_dir, replace)
 
-    def run_item(self, item='i', land=True, timeout=120, **source):
-        return Delivery(self.hub, self.hub_dir, 'b', item, timeout).run(land=land, **source)
+    def run_item(self, item='i', land=True, timeout=120, lease=None, **source):
+        return Delivery(self.hub, self.hub_dir, 'b', item, timeout, lease).run(land=land, **source)
+
+    def claim(self, name):
+        result = self.verification.claim('claim-' + name, self.wid, name)
+        return {key: result[key] for key in ('controller_id', 'controller_epoch')}
 
     def stage(self):
         return git(self.repo, 'rev-parse', 'stage/b')
@@ -489,6 +501,109 @@ class DeliverTest(unittest.TestCase):
             self.run_item(task_id=task_id)
         self.assertEqual(self.stage(), self.base)
 
+    def test_takeover_during_review_fences_land_but_new_owner_can_reuse_proof(self):
+        self.init(core=True, reviewers=['codex'])
+        task, commit = self.task('a', {'greet.sh': 'echo hi\n'})
+        old, new = self.claim('a'), {}
+        rpc = self.hub.call
+
+        def handoff(tool, args, **kwargs):
+            if tool == 'get_result' and args['task_id'] == 'review1':
+                new.update(self.claim('b'))
+            return rpc(tool, args, **kwargs)
+
+        with mock.patch.object(self.hub, 'call', handoff):
+            first = self.run_item(task_id=task, lease=old)
+        self.assertEqual((first['outcome'], first['landed'], self.stage()), ('needs_controller', False, self.base))
+        self.assertIn('CONTROLLER_STALE', first['reason'])
+        self.assertEqual(first['review']['verdict'], 'PASS')
+        again = self.run_item(task_id=task, lease=new)
+        self.assertEqual((again['landed'], self.hub.dispatches, self.stage()), (True, 1, commit))
+
+    def test_cached_noncore_candidate_still_requires_current_strict_lease(self):
+        self.init()
+        _, commit = self.task('a', {'greet.sh': 'echo hi\n'})
+        old = self.claim('a')
+        self.assertEqual(self.run_item(commit=commit, land=False, lease=old)['outcome'], 'done')
+        new = self.claim('b')
+        for bad in (old, None, dict(new, controller_epoch=True), dict(new, controller_epoch=2.0)):
+            with self.subTest(lease=bad):
+                result = self.run_item(commit=commit, lease=bad)
+                self.assertEqual((result['outcome'], self.stage()), ('needs_controller', self.base))
+        self.assertTrue(self.run_item(commit=commit, lease=new)['landed'])
+
+    def test_landing_precedes_a_claim_started_inside_ref_update(self):
+        self.init()
+        _, commit = self.task('a', {'greet.sh': 'echo hi\n'})
+        old = self.claim('a')
+        real, started, claims = deliver.run_safe_git, threading.Event(), []
+
+        def claim():
+            started.set()
+            return self.claim('b'), self.stage()
+
+        def update(repo, *args, **kwargs):
+            if args[:3] == ('update-ref', '--no-deref', 'refs/heads/stage/b'):
+                claims.append(pool.submit(claim))
+                self.assertTrue(started.wait(5))
+                with self.assertRaises(TimeoutError):
+                    claims[0].result(timeout=.25)
+            return real(repo, *args, **kwargs)
+
+        with ThreadPoolExecutor(1) as pool, mock.patch.object(deliver, 'run_safe_git', update):
+            self.assertTrue(self.run_item(commit=commit, lease=old)['landed'])
+        lease, seen = claims[0].result()
+        self.assertEqual((lease['controller_epoch'], seen), (2, commit))
+        self.assertEqual(self.run_item(commit=commit, lease=lease)['reason'], '已合入')
+
+    def test_missing_store_is_closed_but_pure_local_commit_still_works(self):
+        self.init()
+        _, commit = self.task('a', {'greet.sh': 'echo hi\n'})
+        (self.hub_dir / 'tasks.db').rename(self.hub_dir / 'old.db')
+        self.assertEqual(self.run_item(commit=commit)['outcome'], 'needs_controller')
+        self.assertFalse((self.hub_dir / 'tasks.db').exists())
+        self.assertEqual(self.stage(), self.base)
+        init_batch(dict(self.manifest(), work_item_id=None), self.hub_dir, True)
+        self.assertTrue(self.run_item(commit=commit)['landed'])
+
+    def test_manifest_cannot_rebind_cached_evidence_to_another_work_item(self):
+        self.init()
+        _, commit = self.task('a', {'greet.sh': 'echo hi\n'})
+        delivery = Delivery(self.hub, self.hub_dir, 'b', 'i', 60)
+        delivery.run(commit=commit)
+        other = self.items.create('other')['work_item_id']
+        init_batch(dict(self.manifest(), work_item_id=other), self.hub_dir, True)
+        with self.assertRaises(deliver.Stop):
+            delivery.land(self.base, commit)
+        self.assertEqual(self.stage(), self.base)
+
+    def test_incomplete_or_conflicting_formal_lines_never_authorize_landing(self):
+        self.init(core=True, reviewers=['codex'])
+        for i, marker in enumerate(('VERDICT: FAIL', 'verdict: FAIL', 'VERDICT：FAIL', 'VERDICT: PASS bad',
+                                    'VERDICT FAIL', '## VERDICT: FAIL', '\u3000VERDICT: FAIL',
+                                    'VERDICT: FAIL\n' + 'x' * 7000)):
+            with self.subTest(marker=marker[:40]):
+                self.hub.answers = [marker + '\nVERDICT: PASS {commit}']
+                task, _ = self.task('a' + str(i), {'greet.sh': f'echo hi # {i}\n'})
+                report = self.run_item(task_id=task)
+                self.assertEqual((report['outcome'], report['review']['verdict'], self.stage()),
+                                 ('needs_controller', 'INCONCLUSIVE', self.base))
+                self.assertFalse(self.run_item(task_id=task)['landed'])
+        self.hub.answers = ['上轮 FAIL 已修复。\n**VERDICT: PASS {commit}**']
+        task, commit = self.task('ok', {'greet.sh': 'echo hi\n'})
+        self.assertEqual((self.run_item(task_id=task)['landed'], self.stage()), (True, commit))
+
+    def test_uncertified_cached_pass_cannot_land(self):
+        self.init(core=True, reviewers=['codex'])
+        task, commit = self.task('a', {'greet.sh': 'echo hi\n'})
+        delivery = Delivery(self.hub, self.hub_dir, 'b', 'i', 60)
+        delivery.run(task_id=task)
+        delivery.state['records'][commit]['review'] = dict(verdict='PASS', task_id='old',
+                                                          answer=f'VERDICT: FAIL\nVERDICT: PASS {commit}')
+        delivery.save()
+        self.assertEqual(self.run_item(task_id=task)['outcome'], 'needs_controller')
+        self.assertEqual(self.stage(), self.base)
+
 
 class ManifestTest(unittest.TestCase):
     def setUp(self):
@@ -508,6 +623,7 @@ class ManifestTest(unittest.TestCase):
                     {'top': {'repo': 'relative'}}, {'top': {'extra': 1}}, {'checks': []}, {'base': 'main'},
                     {'allow': []}, {'allow': ['/etc/']}, {'allow': ['a/../b']}, {'typo': 1}, {'core': True},
                     {'core': True, 'reviewers': ['codex']}, {'network': 'all'}, {'check_timeout': 0},
+                    {'top': {'work_item_id': '  '}}, {'top': {'work_item_id': False}},
                     {'read': [str(home)]}, {'read': ['/']}, {'read': ['relative']}, {'authors': ['me']},
                     {'links': {'../x': str(self.dir)}},
                     {'top': {'items': [dict(self.manifest()['items'][0], id=i) for i in ('x', 'X')]}}):

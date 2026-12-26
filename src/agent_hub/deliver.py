@@ -25,15 +25,16 @@ from .client import Client, wait_for_quota, wait_for_tasks
 from .config import data_dir, private_dir
 from .models import HubError, redact
 from .quota import is_quota_error_text
+from .review_verdict import review_verdict
 from .seatbelt import (build_acceptance_profile, cleanup_task_tmpdir, create_task_tmpdir, seatbelt_unavailable_reason,
                        sensitive_read_conflict, wrap_command)
+from .verification import Verification
 from .workspaces import run_safe_git
 
-POLICY_VERSION = 1  # bump when the sandbox or the landing rules change: older records stop counting
+POLICY_VERSION = 2  # bump when the sandbox or the landing rules change: older records stop counting
 EXIT_CODES = {'done': 0, 'failed': 1, 'timeout': 2, 'needs_controller': 3}
 _NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
 _SHA = re.compile(r'[0-9a-f]{40}')
-_VERDICT = re.compile(r'^[\s*`]*VERDICT:\s*(PASS|FAIL)\s+([0-9a-f]{40})[\s*`]*$', re.M)
 _FAMILIES = (('gemini', 'gemini'), ('claude', 'claude'), ('gpt', 'gpt'))
 _POOL_FAMILY = {'codex': 'gpt', 'claude': 'claude'}  # CLIs that only ever run their own vendor's models
 _ITEM_DEFAULTS = {'goal': '', 'protect': [], 'check_timeout': 1800, 'network': 'none', 'read': [], 'links': {},
@@ -121,7 +122,10 @@ def parse_manifest(raw):
     items = [_check_item(item) for item in raw['items']]
     if len({item['id'].lower() for item in items}) != len(items):  # they name files on a case-insensitive disk
         _bad('条目 id 重复')
-    if any(item['core'] for item in items) and not isinstance(raw.get('work_item_id'), str):
+    wid = raw.get('work_item_id')
+    if wid is not None and (not isinstance(wid, str) or not wid.strip()):
+        _bad('work_item_id 须为非空字符串')
+    if any(item['core'] for item in items) and not wid:
         _bad('有核心条目时必须填 work_item_id')
     return dict(batch=raw['batch'], repo=str(Path(repo).resolve()), stage=stage,
                 work_item_id=raw.get('work_item_id'), items=items)
@@ -372,7 +376,8 @@ class Delivery:
         if self.item is None:
             raise HubError('NOT_FOUND', '清单里没有这个条目')
         self.digest = hashlib.sha256(json.dumps(
-            [POLICY_VERSION, self.repo, self.stage, self.item], sort_keys=True).encode()).hexdigest()
+            [POLICY_VERSION, self.repo, self.stage, self.manifest['work_item_id'], self.item],
+            sort_keys=True).encode()).hexdigest()
         try:
             self.state = json.loads(self.state_path.read_text(encoding='utf-8'))
         except FileNotFoundError:
@@ -402,13 +407,16 @@ class Delivery:
 
     def candidate_from_task(self, task_id):
         """Commit of a finished Hub task plus the model families that wrote it."""
-        if task_id in self.state['candidates']:
+        if self.state['candidates'].get(task_id, {}).get('digest') == self.digest:
             return self.state['candidates'][task_id]
         outcome, _ = wait_for_tasks(self.client, [task_id], self.remaining())
         if outcome != 'done':
             raise Stop('needs_controller' if outcome == 'needs_user' else 'timeout',
                        '任务需要用户处理' if outcome == 'needs_user' else '等任务结束超时')
         task = self.client.call('get_task', {'task_id': task_id})
+        if (self.manifest['work_item_id'] and task.get('work_item_id')
+                and task['work_item_id'] != self.manifest['work_item_id']):
+            raise Stop('needs_controller', '候选任务与批次清单不属于同一工作项')
         result = self.client.call('get_result', {'task_id': task_id})
         if task.get('state') != 'succeeded' or task.get('mode') != 'edit_worktree':
             raise Stop('needs_controller', f'任务状态为 {task.get("state")}，不能作为候选')
@@ -434,7 +442,8 @@ class Delivery:
             previous = task.get('parent_id') or (task.get('work_related_task_id')
                                                  if task.get('work_relation') != 'review' else None)
             task = self.client.call('get_task', {'task_id': previous}) if previous else None
-        self.state['candidates'][task_id] = dict(commit=commit, authors=sorted(families), task_id=task_id)
+        self.state['candidates'][task_id] = dict(commit=commit, authors=sorted(families), task_id=task_id,
+                                                  digest=self.digest)
         self.save()
         return self.state['candidates'][task_id]
 
@@ -443,11 +452,12 @@ class Delivery:
         """From the model recorded when the task ran: the executor may be configured differently by now."""
         return model_family(task.get('model'), agents.get(task.get('agent')) or {})
 
-    def proven(self, record):
+    def proven(self, commit, record):
         """Landing evidence for exactly this commit under the current manifest entry."""
         if record.get('digest') != self.digest or not (record.get('acceptance') or {}).get('passed'):
             return False
-        return not self.item['core'] or (record.get('review') or {}).get('verdict') == 'PASS'
+        review = record.get('review') or {}
+        return not self.item['core'] or (review.get('verdict') == 'PASS' and review.get('verified_sha') == commit)
 
     def prepare(self, candidate):
         """(stage head, commit to land, already landed)."""
@@ -460,7 +470,7 @@ class Delivery:
             raise Stop('needs_controller', 'stage 分支不存在')
         source = candidate['commit']
         for commit, record in self.state['records'].items():
-            if record['source'] == source and self.proven(record) and _is_ancestor(self.repo, commit, head):
+            if record['source'] == source and self.proven(commit, record) and _is_ancestor(self.repo, commit, head):
                 return head, commit, True
         # Other items may have landed between freezing the manifest and dispatching this one: what the
         # candidate already shares with the stage is not its own change.
@@ -475,9 +485,10 @@ class Delivery:
                  target)
         paths = check_range(self.repo, head, target, self.item)
         record = self.state['records'].get(target)
-        if record is None or record['digest'] != self.digest or record['authors'] != candidate['authors']:
+        if (record is None or record['digest'] != self.digest or record['authors'] != candidate['authors']
+                or record.get('task_id') != candidate.get('task_id') or record.get('base') != head):
             self.state['records'][target] = dict(digest=self.digest, source=source, base=head, paths=paths,
-                                                 authors=candidate['authors'])
+                                                 authors=candidate['authors'], task_id=candidate.get('task_id'))
             self.save()
         return head, target, False
 
@@ -567,21 +578,24 @@ class Delivery:
             if is_quota_error_text(errors):
                 return None
             raise Stop('needs_controller', f'审核任务 {review["task_id"]} 状态为 {result.get("state")}，重跑会重新派发')
-        verdicts = {match.groups() for match in _VERDICT.finditer(answer)}
+        verdict, _ = review_verdict(answer.splitlines(), review['request']['prompt'], commit=commit)
         tree = Path(review['request']['cwd'])
         untouched = (not result.get('workspace_modified') and _resolve(tree, 'HEAD') == commit
                      and not _tree_state(tree, tree.parent / f'{commit}.git'))
         ran_as = self.task_family(self.client.call('get_task', {'task_id': review['task_id']}),
                                   self.client.call('list_agents', {'verbose': True}))
         independent = ran_as and ran_as not in {*record['authors'], *self.item['authors']}
-        valid = len(verdicts) == 1 and next(iter(verdicts))[1] == commit and untouched and independent
-        review.update(verdict=next(iter(verdicts))[0] if valid else 'INCONCLUSIVE', answer=redact(answer)[-6000:])
+        valid = verdict is not None and untouched and independent
+        review.update(verdict=verdict if valid else 'INCONCLUSIVE', verified_sha=commit if valid else None,
+                      answer=redact(answer)[-6000:])
         self.save()
         self.drop_review_checkout(tree)
-        return self.check_verdict(review)
+        return self.check_verdict(review, commit)
 
     @staticmethod
-    def check_verdict(review):
+    def check_verdict(review, commit):
+        if review.get('verified_sha') != commit:
+            raise Stop('needs_controller', '审核证据缺失、冲突、与提交不符或未通过独立性检查')
         if review['verdict'] == 'PASS':
             return True
         raise Stop('failed' if review['verdict'] == 'FAIL' else 'needs_controller',
@@ -591,10 +605,20 @@ class Delivery:
 
     def land(self, head, commit):
         with _locked(self.directory / '.manifest.lock', self.pause):
+            digest = self.digest
             self.load()  # judge by what is on disk now
-            if commit not in self.state['records'] or not self.proven(self.state['records'][commit]):
+            record = self.state['records'].get(commit)
+            if (self.digest != digest or not record or record.get('base') != head
+                    or not self.proven(commit, record)):
                 raise Stop('needs_controller', f'{commit[:12]} 没有通过的验收（或审核）记录，拒绝合入')
-            moved = run_safe_git(self.repo, 'update-ref', '--no-deref', self.stage, commit, head)
+            try:
+                with Verification.landing_fence(self.directory.parent.parent / 'tasks.db',
+                                                self.manifest['work_item_id'], record.get('task_id'), **self.lease):
+                    moved = run_safe_git(self.repo, 'update-ref', '--no-deref', self.stage, commit, head, timeout=3)
+            except HubError as error:
+                raise Stop('needs_controller', f'{error.code} {error}') from error
+            except subprocess.TimeoutExpired as error:
+                raise Stop('needs_controller', 'stage 更新超时，请核实分支头后重跑') from error
         if moved.returncode:
             raise Stop('needs_controller', 'stage 已被改动，合入失败')
 
@@ -614,8 +638,11 @@ class Delivery:
                 candidate = dict(commit=commit, authors=[], task_id=None)
             else:
                 raise Stop('needs_controller', '--commit 须为仓库里存在的 40 位完整 SHA')
+            digest = self.digest
             while True:
                 with self.lock('stage', self.repo, self.stage):
+                    if self.digest != digest:
+                        raise Stop('needs_controller', '等待期间清单发生变化，请按新清单重跑')
                     head, target, landed = self.prepare(candidate)
                     if landed:
                         return self.report('done', '已合入', target, landed=True)
@@ -623,7 +650,7 @@ class Delivery:
                     record = self.state['records'][target]
                     ready = not self.item['core'] or 'verdict' in record.get('review', {})
                     if ready and self.item['core']:
-                        self.check_verdict(record['review'])
+                        self.check_verdict(record['review'], target)
                     if not ready and self.dispatch_review(target, record, task_id):
                         ready = self.collect_review(target, record)
                     if ready:
