@@ -159,6 +159,11 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                                     quota = dict(quota, switchable=True)
                         agents[name]['quota'] = quota
             return agents if verbose else {name: self._compact_diagnosis(info) for name, info in agents.items()}
+        if tool == 'get_batch_report':
+            from .batch_report import batch_report
+            if not isinstance(arguments, dict) or set(arguments) != {'work_item_id'}:
+                raise HubError('INVALID_ARGUMENT', 'get_batch_report 只接受 work_item_id')
+            return batch_report(self, arguments['work_item_id'])
         if tool == 'get_work_item_summary':
             from .work_item_summary import summary
             if (not isinstance(arguments, dict) or 'work_item_id' not in arguments

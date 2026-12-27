@@ -264,8 +264,9 @@ class RecordActivityServiceTests(unittest.TestCase):
         from agent_hub.mcp_server import mcp
         names = {tool.name for tool in asyncio.run(mcp.list_tools())}
         self.assertIn('record_activity', names)
-        self.assertEqual(len(names), 21)
+        self.assertEqual(len(names), 22)
         self.assertIn('get_work_item_summary', names)
+        self.assertIn('get_batch_report', names)
         self.assertIn('create_work_item', names)
         self.assertIn('link_task', names)
         self.assertIn('reconcile_task', names)

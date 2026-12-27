@@ -41,8 +41,12 @@ def _plain(value, limit):
 def _task_rows(store, wid):
     with store.connection() as db:
         db.execute('BEGIN')
-        if not db.execute('SELECT 1 FROM work_items WHERE id=?', (wid,)).fetchone():
+        item = db.execute("SELECT json_extract(data, '$.batch_policy') FROM work_items WHERE id=?", (wid,)).fetchone()
+        if not item:
             raise HubError('WORK_ITEM_NOT_FOUND', '工作项不存在')
+        policy = json.loads(item[0]) if item[0] else {}
+        if 'category' in policy:
+            policy['category'] = _plain(policy['category'], 64)
         controller = db.execute('SELECT epoch FROM work_item_controllers WHERE work_item_id=?', (wid,)).fetchone()
         # Include link_task targets as well as pre-membership rows with a direct item ID.
         raw = db.execute("""
@@ -120,7 +124,7 @@ def _task_rows(store, wid):
         elif reason:
             row['attention'] = reason
         rows.append(row)
-    return rows, controller[0] if controller else None
+    return rows, controller[0] if controller else None, policy
 
 
 def _batch_rows(directory, manifest, task_ids):
@@ -133,13 +137,17 @@ def _batch_rows(directory, manifest, task_ids):
     features = feature_rows(directory, manifest, head, items)
     covered = {key for f in features for key in f['inputs']}
     rows = [dict(kind='batch', batch=batch, stage_sha=head, state='observed')]
+    descriptions = {f['id']: f for f in manifest.get('features', [])}
     for feature in features:
         missing = feature['missing']
         members = list(feature['inputs'])
+        source = descriptions[feature['id']]
+        details = {key: _plain(source[key], 500) for key in ('expected', 'counterexample') if key in source}
         rows.append(dict(kind='feature', batch=batch, id=feature['id'], action=_plain(feature['action'], 240),
                          state=feature['state'], checked_sha=feature['checked_sha'], target_sha=head,
                          checked_passed=feature['checked_passed'],
-                         item_count=len(members), items=members[:20], missing_count=len(missing), missing=missing[:10]))
+                         item_count=len(members), items=members[:20], missing_count=len(missing), missing=missing[:10],
+                         **details))
     for item in items:
         for key in ('task_id', 'review_task_id'):
             if item.get(key) not in task_ids:
@@ -199,7 +207,7 @@ def summary(service, work_item_id, cursor=None, limit=50):
             or (cursor is not None and (not isinstance(cursor, str)
                 or not re.fullmatch(r'[0-9a-f]{24}:[0-9]{1,12}', cursor)))):
         raise HubError('INVALID_ARGUMENT', '需要工作项 ID、有效游标及 1–100 的整数 limit')
-    tasks, epoch = _task_rows(service.store, work_item_id)
+    tasks, epoch, policy = _task_rows(service.store, work_item_id)
     deliveries = _deliveries(service.root, work_item_id, {row['task_id'] for row in tasks})
     states = dict(Counter(t['state'] for t in tasks))
     counts = dict(tasks=len(tasks), reviews=sum(t['relation'] == 'review' for t in tasks),
@@ -218,7 +226,7 @@ def summary(service, work_item_id, cursor=None, limit=50):
     # Never combine pages from different snapshots. Opaque cursor is scoped to this item and revision.
     urgent = [t for t in tasks if 'attention' in t or t.get('awaiting_review')]
     rows = urgent + deliveries + [t for t in tasks if 'attention' not in t and not t.get('awaiting_review')]
-    revision = digest([work_item_id, epoch, rows])[:24]
+    revision = digest([work_item_id, epoch, rows] + ([policy] if policy else []))[:24]
     start = 0
     if cursor:
         key, offset = cursor.split(':')
@@ -237,15 +245,34 @@ def summary(service, work_item_id, cursor=None, limit=50):
     end = start + len(page)
     return dict(contract_version='1.0', work_item_id=work_item_id, controller_epoch=epoch, totals=counts,
                 states=states, next_action=action, recommendation=ACTIONS[action], rows=page,
-                next_cursor=f'{revision}:{end}' if end < len(rows) else None)
+                next_cursor=f'{revision}:{end}' if end < len(rows) else None,
+                **({'batch_policy': policy} if policy else {}))
+
+
+def _pages(client, wid):
+    args = {'work_item_id': wid, 'limit': 100}
+    while True:
+        page = client.call('get_work_item_summary', args)
+        yield page
+        if not page['next_cursor']:
+            return
+        args['cursor'] = page['next_cursor']
+
+
+def read_handoff(client, wid):
+    """Collect the redacted projection. A changed snapshot aborts before any output."""
+    pages = _pages(client, wid)
+    first = next(pages)
+    rows = list(first['rows'])
+    for page in pages:
+        rows.extend(page['rows'])
+    return dict(first, rows=rows, next_cursor=None)
 
 
 def render_handoff(client, wid):
     """Read all pages, retaining just the current work and the delivery checklist for display."""
-    args = {'work_item_id': wid, 'limit': 100}
     lines = []
-    while True:
-        page = client.call('get_work_item_summary', args)
+    for page in _pages(client, wid):
         if not lines:
             n = page['totals']
             lines.extend([f'工作项 {wid}  主控轮次 {page["controller_epoch"] or "未接管"}',
@@ -253,6 +280,9 @@ def render_handoff(client, wid):
                           f'待审 {n["awaiting_review"]}  已集成 {n["landed"]}/{n["items"]}  '
                           f'功能通过 {n["passed_features"]}/{n["features"]}',
                           '建议  ' + page['recommendation']])
+            if page.get('batch_policy'):
+                lines.append('批次设置  ' + json.dumps(page['batch_policy'], ensure_ascii=False, sort_keys=True))
+                lines.append(f'耗时与选模  agent-hub report {wid}')
         for row in page['rows']:
             if row['kind'] == 'task':
                 if row.get('attention') or row.get('awaiting_review') or row['state'] not in TERMINAL:
@@ -269,6 +299,7 @@ def render_handoff(client, wid):
                 if row.get('checked_passed') is False and row['state'] != 'failed':
                     parts.append('该次未通过')
                 lines.append('  ' + '  '.join(part for part in parts if part))
-        if not page['next_cursor']:
-            return '\n'.join(lines)
-        args['cursor'] = page['next_cursor']
+                for key, title in (('expected', '预期'), ('counterexample', '反例')):
+                    if row.get(key):
+                        lines.append(f'  {title}  {row[key]}')
+    return '\n'.join(lines)

@@ -8,7 +8,7 @@ from agent_hub.deliver import Delivery, init_batch
 from agent_hub.models import HubError
 from agent_hub.seatbelt import seatbelt_available
 from agent_hub.service import Service
-from agent_hub.work_item_summary import render_handoff
+from agent_hub.work_item_summary import read_handoff, render_handoff
 from hub_fixtures import Fake, ensure_work_item
 from test_deliver import git
 
@@ -112,6 +112,27 @@ class SummaryTest(unittest.TestCase):
         row = self.read()['rows'][0]
         self.assertEqual((row['task_id'], row['attention']), (task['id'], 'merge_blocked'))
 
+    def test_complete_json_handoff_aborts_on_snapshot_change(self):
+        self.wid = self.hub.call('create_work_item', dict(request_id='budget',
+                                 batch_policy={'capacity': 3, 'reserve': 1}))['work_item_id']
+        ids = [self.add() for _ in range(103)]
+        full = read_handoff(self.hub, self.wid)
+        self.assertIsNone(full['next_cursor'])
+        self.assertCountEqual(ids, [r['task_id'] for r in full['rows']])
+        self.assertEqual(full['batch_policy']['reserve'], 1)
+        self.assertIn('agent-hub report', render_handoff(self.hub, self.wid))
+
+        def get_page(tool, args):
+            if 'cursor' in args:
+                self.add()
+            return self.hub.call(tool, args)
+
+        with patch('agent_hub.client.Client.call', side_effect=get_page):
+            from agent_hub.client import Client
+            with self.assertRaises(HubError) as err:
+                read_handoff(Client(self.root), self.wid)
+            self.assertEqual(err.exception.code, 'SUMMARY_CHANGED')
+
     @unittest.skipUnless(seatbelt_available(), 'needs macOS sandbox-exec')
     def test_summary_reads_current_evidence_and_never_runs_acceptance(self):
         repo = self.root / 'repo'
@@ -130,6 +151,7 @@ class SummaryTest(unittest.TestCase):
         init_batch(manifest, self.hub.root)
         self.assertEqual(self.read()['totals']['uncovered_items'], 1)
         manifest['features'] = [dict(id='F1', action='open\x1b[2J /Users/private token=SECRET',
+                                     expected='新内容 api_key=SECRET', counterexample='旧内容 /Users/private',
                                      items=['i'], checks=['test "$(cat a)" = new # DO_NOT_PRINT'])]
         init_batch(manifest, self.hub.root, replace=True)
         self.assertEqual(self.read()['rows'][1]['missing'], ['i'])
@@ -142,6 +164,8 @@ class SummaryTest(unittest.TestCase):
         self.assertTrue(page['rows'][1]['checked_passed'])
         self.assertNotIn('\x1b', render_handoff(self.hub, self.wid))
         self.assertIn('联合验收通过', render_handoff(self.hub, self.wid))
+        self.assertIn('预期  新内容', render_handoff(self.hub, self.wid))
+        self.assertIn('反例  旧内容', render_handoff(self.hub, self.wid))
         self.assertEqual((page['rows'][1]['checked_sha'], page['rows'][2]['landed_sha']), (head, head))
         for forbidden in ('DO_NOT_PRINT', 'SECRET', '/Users/private', str(self.root)):
             self.assertNotIn(forbidden, str(page))

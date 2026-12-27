@@ -38,6 +38,8 @@ class WaitMCPTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIn('work_item_id', tools['submit_task'].inputSchema['properties'])
                         self.assertIn('review_required', tools['submit_task'].inputSchema['properties'])
                         self.assertTrue(tools['get_work_item_summary'].annotations.readOnlyHint)
+                        self.assertTrue(tools['get_batch_report'].annotations.readOnlyHint)
+                        self.assertIn('batch_policy', tools['create_work_item'].inputSchema['properties'])
                         caps = json.loads((await session.call_tool('get_capabilities', {})).content[0].text)
                         self.assertEqual(caps['contract_version'], '1.0')
                         missing = json.loads((await session.call_tool('get_artifact', {'artifact_id': 'missing'})).content[0].text)
@@ -45,7 +47,13 @@ class WaitMCPTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(missing['error']['code'], 'ARTIFACT_NOT_FOUND')
                         self.assertTrue(tools['wait_for_task'].annotations.readOnlyHint)
                         work_item = json.loads((await session.call_tool('create_work_item', dict(
-                            request_id='wi:mcp-wait', title='mcp wait'))).content[0].text)
+                            request_id='wi:mcp-wait', title='mcp wait',
+                            batch_policy={'category': 'mcp', 'max_pending': 2}))).content[0].text)
+                        metrics = await session.call_tool('get_batch_report', dict(work_item_id=work_item['work_item_id']))
+                        report = json.loads(metrics.content[0].text)
+                        self.assertEqual(report['batch_policy'], work_item['batch_policy'])
+                        self.assertEqual(report['timing']['total_tasks'], 0)
+                        self.assertIsNone(report['advice']['recommended_model'])
                         created = await session.call_tool('submit_task', dict(request_id='mcp-wait',
                             agent='fake', prompt='wait', cwd=td, mode='read_only',
                             work_item_id=work_item['work_item_id']))

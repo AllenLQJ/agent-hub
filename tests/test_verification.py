@@ -1629,8 +1629,9 @@ class NodeTransferTests(unittest.TestCase):
         import asyncio
         from agent_hub.mcp_server import mcp
         names = {tool.name for tool in asyncio.run(mcp.list_tools())}
-        self.assertEqual(len(names), 21)
+        self.assertEqual(len(names), 22)
         self.assertIn('get_work_item_summary', names)
+        self.assertIn('get_batch_report', names)
         self.assertIn('list_nodes', names)
         self.assertIn('record_activity', names)
         self.assertIn('create_work_item', names)

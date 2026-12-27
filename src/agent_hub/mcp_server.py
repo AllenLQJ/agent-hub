@@ -341,6 +341,15 @@ def get_work_item(task_id: str, include_events: bool = False) -> dict:
 
 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+def get_batch_report(work_item_id: str) -> dict:
+    """本机只读批次报告。查看耗时、审核排队、并行重叠、返工及同类别历史首审比较。
+
+    样本或证据不足时不推荐。不会派发、认领、切模型或查询外部额度。
+    """
+    return invoke('get_batch_report', {'work_item_id': work_item_id})
+
+
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 def get_work_item_summary(work_item_id: str, cursor: str | None = None, limit: StrictInt = 50) -> dict:
     """按工作项 ID 只读汇总各任务链、待办、审核和实际集成验收。不会接管、派发或运行检查。
 
