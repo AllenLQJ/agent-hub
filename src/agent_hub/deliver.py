@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -108,20 +109,63 @@ def _check_commands(item):
             _bad(f'read / links 不能放行凭据或会话目录：{path}（{conflict}）')
 
 
+_FEATURE_FIELDS = {'id', 'action', 'items', 'checks', 'expected', 'counterexample'}
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            _bad('checklist 含重复键')
+        result[key] = value
+    return result
+
+
+def _reject_constant(value):
+    _bad('checklist 含非法 JSON 常量')
+
+
+def _read_checklist(path):
+    limit = 1024 * 1024
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            _bad('checklist 须为普通文件')
+        with open(path, 'rb') as handle:
+            data = handle.read(limit + 1)
+        if len(data) > limit:
+            _bad('checklist 超过 1 MiB')
+        raw = json.loads(data.decode('utf-8'), object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    except (OSError, ValueError, RecursionError) as error:
+        _bad(f'无法读取 checklist：{error}')
+    if (not isinstance(raw, dict) or set(raw) != {'version', 'features'}
+            or type(raw['version']) is not int or raw['version'] != 1):
+        _bad('checklist 只能包含整数 version 1 和 features')
+    features = raw['features']
+    if not isinstance(features, list) or not features:
+        _bad('checklist.features 须为非空列表')
+    if any(not isinstance(spec, dict) or set(spec) - _FEATURE_FIELDS for spec in features):
+        _bad('外置功能字段无效')
+    return features
+
+
 def _check_features(raw, item_ids):
     if not isinstance(raw, list) or not raw:
         _bad('features 须为非空列表')
     defaults = {k: _ITEM_DEFAULTS[k] for k in ('check_timeout', 'network', 'read', 'links', 'env')}
     result, seen = [], set()
     for spec in raw:
-        if not isinstance(spec, dict) or set(spec) - set(defaults) - {'id', 'action', 'items', 'checks'}:
+        if not isinstance(spec, dict) or set(spec) - set(defaults) - _FEATURE_FIELDS:
             _bad('功能字段无效')
-        ident, action = spec.get('id'), spec.get('action')
+        ident = spec.get('id')
         if not isinstance(ident, str) or not _NAME.fullmatch(ident) or ident.lower() in seen:
             _bad('功能 id 无效或重复')
         seen.add(ident.lower())
-        if not isinstance(action, str) or not action.strip() or len(action) > 500 or '\0' in action:
-            _bad('action 须为 1–500 字符的用户操作说明')
+        for field in ('action', 'expected', 'counterexample'):
+            if field != 'action' and field not in spec:
+                continue
+            value = spec.get(field)
+            if not isinstance(value, str) or not value.strip() or len(value) > 500 or '\0' in value:
+                _bad(f'{field} 须为 1–500 字符的非空说明')
         members = _strings(spec.get('items'), 'feature.items', required=True)
         if len(set(members)) != len(members) or set(members) - item_ids:
             _bad('功能引用了未知或重复的条目')
@@ -181,9 +225,28 @@ def _locked(path, wait=time.sleep):
         yield
 
 
-def init_batch(raw, root, replace=False):
+def init_batch(raw, root, replace=False, *, checklists=(), require_coverage=False):
     """Freeze the manifest before dispatch; later runs only read this copy."""
+    if checklists:
+        if not isinstance(raw, dict):
+            _bad('顶层须为对象')
+        inline = raw.get('features', [])
+        if 'features' in raw and (not isinstance(inline, list) or not inline):
+            _bad('features 须为非空列表')
+        features = inline.copy()
+        for path in checklists:
+            features.extend(_read_checklist(path))
+        raw = {**raw, 'features': features}
     manifest = parse_manifest(raw)
+    try:
+        json.dumps(manifest, ensure_ascii=False).encode('utf-8')
+    except UnicodeEncodeError:
+        _bad('清单含无效 Unicode 字符')
+    if require_coverage:
+        covered = {name for feature in manifest.get('features', []) for name in feature['items']}
+        missing = [item['id'] for item in manifest['items'] if item['id'] not in covered]
+        if missing:
+            _bad('功能未覆盖条目 ' + ', '.join(missing))
     directory = Path(root) / 'deliveries' / manifest['batch']
     private_dir(directory)
     path = directory / 'manifest.json'
@@ -402,10 +465,11 @@ class Delivery:
             self.manifest = json.loads((self.directory / 'manifest.json').read_text(encoding='utf-8'))
         except FileNotFoundError:
             raise HubError('NOT_FOUND', '批次清单不存在，请先运行 agent-hub deliver init') from None
-        if self.item_id is None:
-            self.manifest = parse_manifest(self.manifest)
-            if self.manifest['batch'] != self.directory.name:
-                _bad('清单与批次目录不一致')
+        except (ValueError, RecursionError) as error:
+            _bad(f'冻结清单 JSON 损坏：{error}')
+        parse_manifest(self.manifest)  # Validate without changing the frozen digest.
+        if self.manifest['batch'] != self.directory.name:
+            _bad('清单与批次目录不一致')
         self.repo, self.stage = self.manifest['repo'], 'refs/heads/' + self.manifest['stage']
         self.plan = plan_digest(self.manifest)
         if self.item_id is None:
@@ -906,6 +970,8 @@ def main(argv=None):
     commands = parser.add_subparsers(dest='action', required=True)
     init = commands.add_parser('init', help='派发前冻结批次清单（格式见 docs/deliver.md）')
     init.add_argument('manifest', help='JSON 文件')
+    init.add_argument('--checklist', action='append', default=[], help='外置功能清单 JSON 文件，可重复')
+    init.add_argument('--require-coverage', action='store_true', help='要求功能覆盖每个条目')
     init.add_argument('--replace', action='store_true', help='用新清单换掉已冻结的；条目有变的旧记录失效')
     run = commands.add_parser('run', help='推进一个条目；放后台运行，重跑从断点继续。退出码 0 完成，1 未通过，2 超时，3 要主控处理')
     run.add_argument('batch')
@@ -926,7 +992,9 @@ def main(argv=None):
     try:
         if args.action == 'init':
             raw = json.loads(Path(args.manifest).read_text(encoding='utf-8'))
-            print(json.dumps(init_batch(raw, data_dir(), args.replace), ensure_ascii=False, indent=2))
+            result = init_batch(raw, data_dir(), args.replace, checklists=args.checklist,
+                                require_coverage=args.require_coverage)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         lease = {k: v for k, v in (('controller_id', args.controller_id), ('controller_epoch', args.controller_epoch))
                  if v is not None}
