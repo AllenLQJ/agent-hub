@@ -20,7 +20,8 @@ def project_key(cwd):
 
 
 def _file(value):
-    if not isinstance(value, str) or not value or '\0' in value or PureWindowsPath(value).anchor:
+    if (not isinstance(value, str) or not value.strip() or len(value) > 1000 or '\0' in value
+            or PureWindowsPath(value).anchor):
         return ''
     name = PurePosixPath(value.replace('\\', '/'))
     if '..' in name.parts or not name.parts:
@@ -112,7 +113,8 @@ def check(db, request):
     task = dict(cwd=cwd, context={'payload': {'work_scope': request}})
     hits = list(active_matches(db, task, project_key(cwd))) if db is not None else []
     for i, thread in enumerate(threads):
-        if thread.get('status') not in ('active', 'running') or thread.get('mode') in ('read_only', 'text_only'):
+        if (thread.get('status') not in ('active', 'running', 'queued', 'waiting_for_user', 'cancelling')
+                or thread.get('mode') in ('read_only', 'text_only')):
             continue
         if thread.get('id') and thread['id'] == request.get('self'):
             continue

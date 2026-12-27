@@ -22,6 +22,8 @@ description: Quota-aware workflow for multi-model coding through Agent Hub. The 
 
 ## 开工前判断
 
+以下 Hub 命令在项目的 Python 环境运行。本机有同名看板启动器时，统一用 `python -m agent_hub` 替换 `agent-hub`。
+
 - 开工前把同项目内获准可见的活跃对话按目标和写入文件查重。用现有会话列表，排除自己、已结束和只读任务，仅传最少的同仓元数据给本机 `agent-hub preflight --arguments -`。对话权限不足时注明覆盖范围。对目标相似但表述不同的情况由主控判断，不扩读聊天正文。手动改文件也要核对本地差异。没有冲突不打扰用户。
 - 派发编辑任务时用 `context={"contract_version":"1.0","payload":{"work_scope":{"goal":"具体交付目标","files":["src/a.py"]}}}`，路径相对仓库。收到 `TASK_OVERLAP` 先核对原任务，能复用就继续原任务，独立部分再拆分。不要换请求号反复试。
 

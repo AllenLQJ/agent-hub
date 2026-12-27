@@ -12,9 +12,10 @@ def report(db, request):
                                or not all(isinstance(x, str) and x for x in chosen)):
         raise HubError('INVALID_ARGUMENT', 'work_items 需要 1–100 个工作项 ID')
     # A work item, not a retry or another review, is the sampling unit.
-    where = 'WHERE m.work_item_id IN (' + ','.join('?' for _ in chosen) + ')' if chosen else ''
+    where = 'AND m.work_item_id IN (' + ','.join('?' for _ in chosen) + ')' if chosen else ''
     items = [r[0] for r in db.execute(f"""
         SELECT m.work_item_id FROM work_item_members m JOIN tasks t ON t.id=m.task_id
+        WHERE m.work_item_id=json_extract(t.data,'$.work_item_id')
         {where} GROUP BY m.work_item_id
         HAVING max(t.state IN ('running','queued','waiting_for_user','cancelling'))=0
           AND max(m.relation='development' AND json_extract(t.data,'$.mode')='edit_worktree')=1
@@ -24,15 +25,17 @@ def report(db, request):
     for wid in items:
         for role, state, agent, model, created, started, ended, receipts in db.execute("""
             SELECT m.relation,t.state,json_extract(t.data,'$.agent'),json_extract(t.data,'$.model'),t.created,
-                   json_extract(t.data,'$.dispatch_started_at'),
-                   (SELECT min(timestamp) FROM events e WHERE e.task_id=t.id AND kind='state'
-                       AND json_extract(e.data,'$.state') NOT IN ('queued','running','waiting_for_user','cancelling')),
+                   json_extract(t.data,'$.slot_started'),
+                   (SELECT timestamp FROM events e WHERE e.task_id=t.id AND kind='state'
+                       AND json_extract(e.data,'$.state') IN ('succeeded','failed','cancelled','timed_out')
+                       AND json_extract(e.data,'$.via') IS NULL ORDER BY seq LIMIT 1),
                    json_extract(t.data,'$.resume_receipts')
             FROM work_item_members m JOIN tasks t ON t.id=m.task_id WHERE m.work_item_id=?
+              AND m.work_item_id=json_extract(t.data,'$.work_item_id')
         """, (wid,)):
             if state not in TERMINAL:
                 continue
-            ok = started is not None and ended is not None and created <= started <= ended
+            ok = isinstance(started, (float, int)) and ended is not None and created <= started <= ended
             groups[role, redact(agent)[:80], redact(model)[:100] if model else 'unknown'].append(
                 (wid, state, started-created if ok else None, ended-started if ok else None,
                  len(set(json.loads(receipts or '{}').values()))))

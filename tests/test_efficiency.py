@@ -16,7 +16,7 @@ class EfficiencyTest(PausedServiceTestCase):
                     relation=relation, related_task_id=target)
         task = self.service.call('submit_task', args)
         if timed:
-            store.update(task['id'], state='running', dispatch_started_at=task['created'] + 7,
+            store.update(task['id'], state='running', slot_started=task['created'] + 7,
                          model='test-v1', resume_receipts={'a': 'resume', 'b': 'resume'})
         if state:
             with patch('agent_hub.store.time.time', return_value=task['created'] + 19):
@@ -55,3 +55,14 @@ class EfficiencyTest(PausedServiceTestCase):
                                       env=dict(os.environ, AGENT_HUB_DATA_DIR=str(self.service.root)))
         self.assertEqual(json.loads(out)['work_items'], 10)
         self.assertEqual(self.service.store.change_token(), old)
+
+    def test_late_links_and_unknown_remote_intervals_do_not_inflate_work(self):
+        wid = ensure_work_item(self.service)
+        self.sample('uncertain', wid, state='delivery_unknown')
+        task = self.service.submit('legacy', 'fake', 'old', str(self.root), 'read_only')
+        self.service.call('link_task', dict(request_id='link', work_item_id=wid, task_id=task['id']))
+        with self.service.store.connection() as db:
+            data = report(db, {})
+        self.assertEqual(len(data['groups']), 1)
+        self.assertEqual(data['groups'][0]['timed'], 0)
+        self.assertEqual(data['work_items'], 1)
