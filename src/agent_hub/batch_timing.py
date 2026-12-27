@@ -42,12 +42,8 @@ def _interval(task, events):
     return None
 
 
-def measure(db, work_item_id):
-    """Count active rows separately. Legacy event starts include preparation in queue time."""
-    linked = db.execute("""
-        SELECT count(*) FROM work_item_members m JOIN tasks t ON t.id=m.task_id
-        WHERE m.work_item_id=? AND json_extract(t.data,'$.work_item_id') IS NOT ?
-    """, (work_item_id, work_item_id)).fetchone()[0]
+def task_intervals(db, work_item_id):
+    """Use one interval validator for both the batch and cross-item reports."""
     tasks = db.execute("""
         SELECT id, state, created, json_extract(data,'$.work_relation') AS relation,
                json_extract(data,'$.parent_id') AS parent,
@@ -55,7 +51,6 @@ def measure(db, work_item_id):
                json_extract(data,'$.slot_started') AS slot
         FROM tasks WHERE json_extract(data,'$.work_item_id')=?
     """, (work_item_id,)).fetchall()
-    reviews = review_task_ids((t['id'], t['parent'], t['relation']) for t in tasks)
     events = {}
     # Drive the events_task lookup from the indexed batch even for small batches.
     for row in db.execute("""
@@ -66,6 +61,18 @@ def measure(db, work_item_id):
         ORDER BY t.id, e.seq
     """, (work_item_id,)):
         events.setdefault(row['id'], []).append(row)
+    intervals = {t['id']: _interval(t, events.get(t['id'], ())) for t in tasks if t['state'] in TERMINAL}
+    return tasks, intervals
+
+
+def measure(db, work_item_id):
+    """Count active rows separately. Legacy event starts include preparation in queue time."""
+    linked = db.execute("""
+        SELECT count(*) FROM work_item_members m JOIN tasks t ON t.id=m.task_id
+        WHERE m.work_item_id=? AND json_extract(t.data,'$.work_item_id') IS NOT ?
+    """, (work_item_id, work_item_id)).fetchone()[0]
+    tasks, intervals = task_intervals(db, work_item_id)
+    reviews = review_task_ids((t['id'], t['parent'], t['relation']) for t in tasks)
 
     result = dict(total_tasks=len(tasks), linked_tasks=linked, timed_tasks=0, active_tasks=0,
                   untimed_tasks=0, event_fallback_tasks=0, review_count=len(reviews),
@@ -79,7 +86,7 @@ def measure(db, work_item_id):
         if task['state'] not in TERMINAL:
             result['active_tasks'] += 1
             continue
-        interval = _interval(task, events.get(task['id'], ()))
+        interval = intervals[task['id']]
         if interval is None:
             result['untimed_tasks'] += 1
             continue

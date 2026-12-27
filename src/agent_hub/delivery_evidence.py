@@ -81,7 +81,7 @@ def stage_head(manifest):
     return head
 
 
-def item_rows(directory, manifest, head):
+def item_rows(directory, manifest, head, *, authors=None):
     """Validate membership against Git. One small history scan serves even a large batch."""
     repo = manifest['repo']
     history = run_safe_git(repo, 'rev-list', '--max-count=4096', head, timeout=5, check=True)
@@ -120,6 +120,9 @@ def item_rows(directory, manifest, head):
                 if match.returncode:
                     raise ValueError('无法核实条目与 stage 的祖先关系')
             row['landed_sha'] = sha
+            if authors is not None:
+                families = set(entry.get('authors', [])) | set(item.get('authors', []))
+                authors.update(families or {'unknown'})
             if row['candidate_sha'] == sha:
                 row['state'] = 'landed'
             break

@@ -3,12 +3,15 @@ import json
 import re
 import subprocess
 from collections import Counter
+from pathlib import Path
 
+from . import build_info
 from .dashboard import _text, review_task_ids
-from .delivery_evidence import NAME, digest, feature_rows, item_rows, stage_head
+from .delivery_evidence import NAME, SHA, digest, feature_rows, item_rows, stage_head
 from .models import HubError, TERMINAL
 from .review_queue import controller_resolutions, pending_development
 from .review_verdict import review_verdict
+from .workspaces import run_safe_git
 
 PAGE_BYTES = 28 * 1024
 REJECTED = frozenset({'REVISION_REQUIRED', 'REJECT', 'REJECTED', 'FAIL', 'FAILED'})
@@ -70,7 +73,7 @@ def _task_rows(store, wid):
         reviews = review_task_ids((r['id'], r['parent'], r['relation']) for r in raw)
         pending = pending_development(db, {wid})[wid]
         settled = controller_resolutions(db, ids)
-        verdicts, explicit = {}, {}
+        verdicts, explicit, signed = {}, {}, {}
         review_ids = sorted(reviews)
         for start in range(0, len(review_ids), 400):
             group = review_ids[start:start + 400]
@@ -81,8 +84,16 @@ def _task_rows(store, wid):
                 answer = result.get('answer')
                 if not isinstance(answer, str) or result.get('workspace_modified'):
                     continue
-                verdict, _ = review_verdict(answer.splitlines(), task.get('prompt'))
+                lines = answer.splitlines()
+                verdict, line = review_verdict(lines, task.get('prompt'))
                 verdicts[task['id']] = verdict
+                if (verdict and line is not None and task.get('mode') == 'read_only'
+                        and not result.get('merge_blocked') and not task.get('workspace_quarantined')):
+                    from .deliver import model_family
+                    target = lines[line].strip().strip(' \t*`')
+                    # review_verdict already validated the formal line, target and allowed whitespace.
+                    if target.startswith('VERDICT:'):
+                        signed[task['id']] = target[-40:], model_family(task.get('model'), {})
         for item in raw:
             if (item['relation'] == 'review' and not item['fix'] and not item['blocked']
                     and verdicts.get(item['id']) == 'PASS' and item['related_task_id'] in reviews):
@@ -100,6 +111,8 @@ def _task_rows(store, wid):
                 row[name] = item[field]
         if review:
             row['verdict'] = verdicts.get(ident)
+            if ident in signed and not item['blocked']:
+                row['review_sha'], row['review_family'] = signed[ident]
         if ident in pending and state == 'succeeded':
             row['awaiting_review'] = True
         reason = None
@@ -127,13 +140,50 @@ def _task_rows(store, wid):
     return rows, controller[0] if controller else None, policy
 
 
+def _batch_facts(repo, head, items, features, authors):
+    """Report separate facts. A local remote-tracking ref never proves a live push."""
+    landed = all(i['state'] == 'landed' for i in items)
+    covered = {key for f in features for key in f['inputs']}
+    tested = (landed and all(i['id'] in covered for i in items)
+              and all(f['state'] == 'passed' and f['checked_sha'] == head for f in features))
+    tracking = run_safe_git(repo, 'rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main^{commit}', timeout=3)
+    cached = tracking.stdout.strip() if not tracking.returncode else ''
+    failed = any(i['state'] == 'failed' for i in items) or any(f['state'] == 'failed' for f in features)
+    if not landed or head not in {i['landed_sha'] for i in items}:
+        authors = set()
+    return dict(tests='passed' if tested else 'failed' if failed else 'unverified',
+                origin_main=('matched' if head == cached else 'different') if SHA.fullmatch(cached) else 'unverified',
+                authors=authors, is_hub=Path(repo).resolve() == build_info.REPO_DIR.resolve())
+
+
+def _release(head, tasks, build, *, authors, is_hub, tests, origin_main):
+    # Execution state and batch evidence come from different snapshots. Do not expose internal fields.
+    reviews = [t for t in tasks if t.get('review_sha') == head]
+    review = 'unverified'
+    if any(t.get('attention') or t.get('awaiting_review') or t['state'] not in TERMINAL for t in tasks):
+        review = 'blocked'
+    elif (authors and authors <= {'gpt', 'claude', 'gemini'}
+          and any(r['verdict'] == 'PASS' and r['review_family'] and r['review_family'] not in authors
+                  for r in reviews)):
+        review = 'passed'
+    runtime = 'unverified'
+    if build and is_hub:
+        commit = build.get('commit') or ''
+        if build.get('dirty') is True:
+            runtime = 'dirty'
+        elif build.get('dirty') is False and re.fullmatch(r'[0-9a-f]{12,40}', commit):
+            runtime = 'matched' if head.startswith(commit) else 'different'
+    return dict(tests=tests, review=review, runtime=runtime, origin_main=origin_main)
+
+
 def _batch_rows(directory, manifest, task_ids):
     batch = directory.name
     if (manifest.get('batch') != batch or not NAME.fullmatch(batch)
             or not isinstance(manifest.get('items'), list) or not manifest['items']):
         raise ValueError('invalid batch')
     head = stage_head(manifest)
-    items = item_rows(directory, manifest, head)
+    authors = set()
+    items = item_rows(directory, manifest, head, authors=authors)
     features = feature_rows(directory, manifest, head, items)
     covered = {key for f in features for key in f['inputs']}
     rows = [dict(kind='batch', batch=batch, stage_sha=head, state='observed')]
@@ -153,6 +203,7 @@ def _batch_rows(directory, manifest, task_ids):
             if item.get(key) not in task_ids:
                 item.pop(key, None)
         rows.append(dict(item, kind='item', batch=batch, covered=item['id'] in covered))
+    rows[0]['facts'] = _batch_facts(manifest['repo'], head, items, features, authors)
     if stage_head(manifest) != head or json.loads((directory / 'manifest.json').read_text(encoding='utf-8')) != manifest:
         raise ValueError('batch changed')
     return rows
@@ -179,6 +230,49 @@ def _deliveries(root, wid, task_ids):
         except (OSError, ValueError, KeyError, TypeError, AttributeError, HubError, subprocess.SubprocessError):
             rows.append(dict(kind='batch', batch=directory.name, state='unavailable'))
     return rows
+
+
+def release_line(row, observation=None):
+    """Fresh remote and non-Hub runtime observations stay in this controller invocation."""
+    checks = row['checks']
+    labels = {'passed': '通过', 'failed': '失败', 'blocked': '待处理', 'unverified': '未核实',
+              'different': '不一致', 'dirty': '启动时有改动', 'matched': '一致'}
+    head = row['stage_sha']
+    remote = '未核实（本地缓存' + labels[checks['origin_main']] + '）'
+    running = checks['runtime']
+    if observation is not None:
+        if not isinstance(observation, dict) or observation.get('stage_sha') != head:
+            raise HubError('SUMMARY_CHANGED', '交付核对目标有变化，请重新读取当前版本')
+        if 'ls_remote' in observation:
+            value = observation['ls_remote']
+            if not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{40}\s+refs/heads/main', value.strip()):
+                raise HubError('INVALID_ARGUMENT', '需要本次主控只读查询的唯一 main 引用')
+            remote = '主控核对一致' if value.split()[0] == head else '主控核对不一致'
+        if 'runtime_sha' in observation:
+            commit = observation['runtime_sha']
+            if not isinstance(commit, str) or not SHA.fullmatch(commit):
+                raise HubError('INVALID_ARGUMENT', '需要实际运行版本的完整提交号')
+            if running == 'unverified' or commit != head:
+                running = 'matched' if commit == head else 'different'
+    return (f"联合测试{labels[checks['tests']]}  独立审核{labels[checks['review']]}  "
+            f"推送{remote}  运行版本{labels[running]}")
+
+
+def check_observations(client, wid, observations):
+    """Check just the supplied batches and reject moved or missing snapshots."""
+    pending, lines = dict(observations), []
+    for page in _pages(client, wid):
+        for row in page['rows']:
+            if row.get('checks') and row['batch'] in pending:
+                observed = pending.pop(row['batch'])
+                if not observed:
+                    raise HubError('INVALID_ARGUMENT', '缺少本次版本证据')
+                lines.append(row['batch'] + '  ' + release_line(row, observed))
+        if not pending:
+            break
+    if pending:
+        raise HubError('INVALID_ARGUMENT', '提交证据未能对应本次交付批次')
+    return '\n'.join(lines)
 
 
 def _action(counts, states):
@@ -222,6 +316,9 @@ def summary(service, work_item_id, cursor=None, limit=50):
                   uncovered_items=sum(r.get('covered') is False for r in deliveries),
                   features=sum(r['kind'] == 'feature' for r in deliveries),
                   passed_features=sum(r['state'] == 'passed' for r in deliveries))
+    for batch in deliveries:
+        if 'facts' in batch:
+            batch['checks'] = _release(batch['stage_sha'], tasks, service.build, **batch.pop('facts'))
     action = _action(counts, states)
     # Never combine pages from different snapshots. Opaque cursor is scoped to this item and revision.
     urgent = [t for t in tasks if 'attention' in t or t.get('awaiting_review')]
@@ -290,6 +387,8 @@ def render_handoff(client, wid):
                     lines.append(f'{LABELS.get(reason, reason)}  {row["task_id"]}  {row["agent"]}')
             elif row['kind'] == 'batch':
                 lines.append(f'批次 {row["batch"]}  stage {row.get("stage_sha") or "未确认"}')
+                if row.get('checks'):
+                    lines.append('  ' + release_line(row))
             else:
                 label = row.get('action') or ('缺少联合场景' if row.get('covered') is False else '')
                 parts = [row['id'], label, LABELS.get(row['state'], row['state'])]

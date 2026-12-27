@@ -8,7 +8,9 @@ from agent_hub.deliver import Delivery, init_batch
 from agent_hub.models import HubError
 from agent_hub.seatbelt import seatbelt_available
 from agent_hub.service import Service
-from agent_hub.work_item_summary import read_handoff, render_handoff
+from agent_hub.work_item_summary import (
+    _batch_facts, _release, check_observations, read_handoff, release_line, render_handoff,
+)
 from hub_fixtures import Fake, ensure_work_item
 from test_deliver import git
 
@@ -104,6 +106,54 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(rows[bad]['resolution'], 'controller')
         self.assertEqual(self.read()['totals']['open_rejections'], 0)
 
+    def test_release_requires_head_coverage_and_independent_review(self):
+        head = 'a' * 40
+        items = [dict(id='i', state='landed', landed_sha=head)]
+        features = [dict(inputs=['i'], state='passed', checked_sha=head)]
+        task = self.add('review', prompt=f'审核 {head}', state=None)
+        self.hub.store.update(task, model='gemini-test')
+        self.hub.store.finish(task, 'succeeded', {'answer': f'VERDICT:  PASS   {head}'})
+        tasks = self.read()['rows']
+        self.assertEqual(tasks[0]['review_sha'], head)
+
+        def audit(authors):
+            return _release(head, tasks, None, **_batch_facts(self.root, head, items, features, authors))
+
+        self.assertEqual(audit({'gpt'})['review'], 'passed')
+        for authors in ({'gemini'}, {'unknown'}, set()):
+            self.assertEqual(audit(authors)['review'], 'unverified')
+        tasks[0]['review_sha'] = 'e' * 40
+        self.assertEqual(audit({'gpt'})['review'], 'unverified')
+        tasks[0]['attention'] = 'review_failed'
+        self.assertEqual(audit({'gpt'})['review'], 'blocked')
+        features[0]['checked_sha'] = 'b' * 40
+        self.assertEqual(audit({'gpt'})['tests'], 'unverified')
+        features.clear()
+        self.assertEqual(audit({'gpt'})['tests'], 'unverified')
+
+    def test_cached_ref_and_runtime_are_separate_from_fresh_push_evidence(self):
+        git(self.root, 'init', '-q', '-b', 'main')
+        git(self.root, 'commit', '-qm', 'init', '--allow-empty')
+        head = git(self.root, 'rev-parse', 'HEAD')
+        git(self.root, 'update-ref', 'refs/remotes/origin/main', head)
+        with patch('agent_hub.build_info.REPO_DIR', self.root):
+            def audit(commit, dirty=False):
+                facts = _batch_facts(self.root, head, [dict(state='pending')], [], set())
+                return _release(head, [], dict(commit=commit, dirty=dirty), **facts)
+            self.assertEqual(audit(head[:12])['runtime'], 'matched')
+            self.assertEqual(audit(head[:12], True)['runtime'], 'dirty')
+            row = dict(stage_sha=head, checks=audit('f' * 12))
+        self.assertEqual(row['checks']['origin_main'], 'matched')
+        self.assertIn('推送未核实', release_line(row))
+        observation = dict(stage_sha=head, ls_remote=head+'\trefs/heads/main\n', runtime_sha=head)
+        line = release_line(row, observation)
+        self.assertIn('推送主控核对一致', line)
+        self.assertIn('运行版本不一致', line)
+        with self.assertRaises(HubError):
+            release_line(row, dict(observation, stage_sha='0' * 40))
+        with self.assertRaises(HubError):
+            release_line(row, dict(observation, ls_remote=head+'\trefs/heads/other'))
+
     def test_task_linked_after_execution_and_quarantine_are_visible(self):
         task = self.hub.submit('historic', 'fake', 'ignored', str(self.root), 'read_only')
         self.hub.store.update(task['id'], workspace_quarantined=True)
@@ -160,6 +210,10 @@ class SummaryTest(unittest.TestCase):
         with patch('agent_hub.deliver.run_acceptance', side_effect=AssertionError('must not execute')):
             page = self.read()
         self.assertEqual((page['next_action'], page['totals']['passed_features']), ('confirm', 1))
+        self.assertEqual(page['rows'][0]['checks']['tests'], 'passed')
+        self.assertIn('独立审核未核实', render_handoff(self.hub, self.wid))
+        self.assertIn('推送主控核对一致', check_observations(self.hub, self.wid, {
+            'test': dict(stage_sha=head, ls_remote=head+'\trefs/heads/main')}))
         self.assertEqual(page['rows'][1]['items'], ['i'])
         self.assertTrue(page['rows'][1]['checked_passed'])
         self.assertNotIn('\x1b', render_handoff(self.hub, self.wid))
@@ -175,6 +229,7 @@ class SummaryTest(unittest.TestCase):
         git(repo, 'update-ref', 'refs/heads/stage/test', 'HEAD', head)
         page = self.read()
         self.assertEqual((page['rows'][1]['state'], page['next_action']), ('stale', 'verify'))
+        self.assertEqual(page['rows'][0]['checks']['tests'], 'unverified')
         (self.hub.root / 'deliveries/test/feature-F1.json').write_text('broken')
         page = self.read()
         self.assertEqual((page['totals']['unavailable_batches'], page['next_action']), (1, 'inspect'))
