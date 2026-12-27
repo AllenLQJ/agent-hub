@@ -107,6 +107,7 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
     复审用同一 work_item_id，related_task_id 必须指向原未通过的审核任务 ID，修复版本写入 prompt。
     返修须 relation=rework 与同一工作项内的 related_task_id。
     review_required=true 标记需要审核的 development，启用并发配置后计入工作项待审上限，不自动派发审核。
+    编辑时可用 context.payload.work_scope 指明 goal 和 files（仓库相对路径）。TASK_OVERLAP 表示未入队，核对原任务后再决定。
     Claude: text_only/read_only/edit_worktree；Codex: read_only/edit_worktree；Antigravity: read_only/edit_worktree/delegate。
     Muse 仅 delegate，Hub 不保证其只读，权限由远端/客户端决定。
     插件与 command 执行器名称可由配置定义；提交前用 list_agents 检查 modes/permissions。
@@ -343,6 +344,7 @@ def get_work_item_summary(work_item_id: str, cursor: str | None = None, limit: S
 
     先看 totals、recommendation 和 rows，再携带 next_cursor 继续，直到为空。若返回 SUMMARY_CHANGED
     则从第一页重读。需要任务详情时用 get_work_item 或 get_result。执行成功不能代替验收通过。
+    批次 checks 核对联合测试、独立审核、origin/main 本地缓存与运行版本。缓存不能证明当前远端状态。
     """
     return invoke('get_work_item_summary', {'work_item_id': work_item_id, 'cursor': cursor, 'limit': limit})
 

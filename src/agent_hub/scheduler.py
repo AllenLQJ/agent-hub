@@ -270,7 +270,7 @@ class SchedulerMixin:
                     exclusive.add(workspace_id)
                 try:
                     # The model that actually runs it: cross-family review depends on this, not on later config.
-                    self.store.update(task['id'], state='running',
+                    self.store.update(task['id'], state='running', dispatch_started_at=time.time(),
                                       model=getattr(self.adapters[task['agent']], 'model', None))
                     worker.start()
                 except Exception:

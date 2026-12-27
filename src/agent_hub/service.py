@@ -8,7 +8,7 @@ import threading
 import time
 from pathlib import Path
 from .models import DEFAULT_GLOBAL_CONCURRENCY, HubError, TERMINAL, redact
-from . import quarantine
+from . import preflight, quarantine
 from .quota import QUOTA_FLOW_MAX_SECONDS, adapter_quota_pool, adapter_quota_provider, is_quota_error_text
 from .store import Store
 from .gateway import Gateway, result_fields
@@ -779,7 +779,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         return {'enforced_by': 'unknown', 'enforced': False, 'allows_write': None}
 
     def public(self, task):
-        result = {k: v for k, v in task.items() if k not in {'prompt', 'resume_session'}}
+        result = {k: v for k, v in task.items() if k not in {'prompt', 'resume_session', '_scope_repo'}}
         result['permissions'] = self.response_permissions(task)
         stored = result.get('result')
         if isinstance(stored, dict) and isinstance(stored.get('permissions'), dict):
@@ -909,6 +909,16 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             initial = dict(initial or {}, controller=controller)
         policy = adapter.permission_policy(mode) if hasattr(adapter, 'permission_policy') else self.permissions(spec)
         initial = dict(initial or {}, permissions=policy)
+        if mode == 'edit_worktree' and work_item_id and work_relation != 'review':
+            repo = initial['_scope_repo'] = preflight.project_key(spec['cwd'])
+            attach = on_create
+
+            def on_create(db, ident):
+                # Check under the same write lock as insertion, but never on request replay.
+                if attach:
+                    attach(db, ident)
+                preflight.guard(db, spec, repo, ident)
+
         task = self.store.create(request_id, spec, initial=initial,
                                  before_insert=lease_check, after_insert=on_create)
         self.verification.track(task)

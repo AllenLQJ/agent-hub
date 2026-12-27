@@ -69,7 +69,7 @@ def main():
         from .deliver import main as deliver
         raise SystemExit(deliver(sys.argv[2:]))
     parser = argparse.ArgumentParser(description='Local Agent Hub')
-    parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'restart', 'rpc', 'show', 'handoff', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine', 'wait', 'wait-quota', 'deliver'],
+    parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'restart', 'rpc', 'show', 'handoff', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine', 'wait', 'wait-quota', 'deliver', 'preflight', 'efficiency'],
                         help='deliver：批次条目的沙箱验收、送审与合入，用法见 agent-hub deliver -h')
     parser.add_argument('tool', nargs='*', metavar='TARGET',
                         help='rpc 工具名；show/clear-quarantine 的目标；wait 的一个或多个 task_id，wait-quota 的一个或多个执行器或额度池（空格或逗号分隔）')
@@ -139,6 +139,25 @@ def main():
         parser.error('--arguments 需要 JSON 对象')
     if args.data_dir: os.environ['AGENT_HUB_DATA_DIR'] = args.data_dir
     from .config import data_dir
+    if args.command in {'preflight', 'efficiency'}:
+        import sqlite3
+        from contextlib import closing
+        from . import efficiency, preflight
+        from .models import HubError
+        path = data_dir() / 'tasks.db'
+        try:
+            if not path.exists() and args.command == 'preflight':
+                result = preflight.check(None, arguments)
+            else:
+                with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+                    db.execute('BEGIN')
+                    result = (preflight.check if args.command == 'preflight' else efficiency.report)(db, arguments)
+        except HubError as error:
+            parser.error(str(error))
+        except (sqlite3.Error, ValueError, TypeError, OSError):
+            parser.error('任务库或输入不可读，未完成核对')
+        print(json.dumps(result, ensure_ascii=False))
+        return
     if args.command == 'prune':
         from .models import HubError
         from .prune import run as prune
@@ -245,7 +264,7 @@ def main():
                     return
             if args.command == 'handoff':
                 from .work_item_summary import render_handoff
-                print(render_handoff(client, target))
+                print(render_handoff(client, target, arguments))
                 return
             result = (open_dashboard(client, label or None, args.history, args.print_url) if args.command == 'dashboard' else
                       client.stop(drain=args.drain, timeout_seconds=args.timeout) if args.command == 'stop' else
