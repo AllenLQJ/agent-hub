@@ -779,8 +779,9 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         return {'enforced_by': 'unknown', 'enforced': False, 'allows_write': None}
 
     def public(self, task):
-        result = {k: v for k, v in task.items() if k not in {'prompt', 'resume_session', '_scope_repo'}}
+        result = {k: v for k, v in task.items() if k not in {'prompt', 'resume_session', 'slot_started'}}
         result['permissions'] = self.response_permissions(task)
+        result.pop('_scope_repo', None)
         stored = result.get('result')
         if isinstance(stored, dict) and isinstance(stored.get('permissions'), dict):
             result['result'] = dict(stored, permissions={k: v for k, v in stored['permissions'].items()

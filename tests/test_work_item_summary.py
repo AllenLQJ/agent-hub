@@ -8,9 +8,10 @@ from agent_hub.deliver import Delivery, init_batch
 from agent_hub.models import HubError
 from agent_hub.seatbelt import seatbelt_available
 from agent_hub.service import Service
-from agent_hub.work_item_summary import _release, release_line, render_handoff
+from agent_hub.work_item_summary import render_handoff
 from hub_fixtures import Fake, ensure_work_item
 from test_deliver import git
+from agent_hub.work_item_summary import _batch_facts, _release, release_line, check_observations
 
 
 class SummaryTest(unittest.TestCase):
@@ -104,14 +105,6 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(rows[bad]['resolution'], 'controller')
         self.assertEqual(self.read()['totals']['open_rejections'], 0)
 
-    def test_task_linked_after_execution_and_quarantine_are_visible(self):
-        task = self.hub.submit('historic', 'fake', 'ignored', str(self.root), 'read_only')
-        self.hub.store.update(task['id'], workspace_quarantined=True)
-        self.hub.store.finish(task['id'], 'succeeded', {'answer': 'ignored'})
-        self.hub.call('link_task', dict(request_id='attach', work_item_id=self.wid, task_id=task['id']))
-        row = self.read()['rows'][0]
-        self.assertEqual((row['task_id'], row['attention']), (task['id'], 'merge_blocked'))
-
     def test_release_requires_head_coverage_and_independent_review(self):
         head = 'a' * 40
         items = [dict(id='i', state='landed', landed_sha=head)]
@@ -123,7 +116,7 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(tasks[0]['review_sha'], head)
 
         def audit(authors):
-            return _release(self.root, head, items, features, authors, tasks, None)
+            return _release(head, tasks, None, **_batch_facts(self.root, head, items, features, authors))
 
         self.assertEqual(audit({'gpt'})['review'], 'passed')
         for authors in ({'gemini'}, {'unknown'}, set()):
@@ -144,8 +137,8 @@ class SummaryTest(unittest.TestCase):
         git(self.root, 'update-ref', 'refs/remotes/origin/main', head)
         with patch('agent_hub.build_info.REPO_DIR', self.root):
             def audit(commit, dirty=False):
-                return _release(self.root, head, [dict(state='pending')], [], set(), [],
-                                dict(commit=commit, dirty=dirty))
+                facts = _batch_facts(self.root, head, [dict(state='pending')], [], set())
+                return _release(head, [], dict(commit=commit, dirty=dirty), **facts)
             self.assertEqual(audit(head[:12])['runtime'], 'matched')
             self.assertEqual(audit(head[:12], True)['runtime'], 'dirty')
             row = dict(stage_sha=head, checks=audit('f' * 12))
@@ -159,6 +152,14 @@ class SummaryTest(unittest.TestCase):
             release_line(row, dict(observation, stage_sha='0' * 40))
         with self.assertRaises(HubError):
             release_line(row, dict(observation, ls_remote=head+'\trefs/heads/other'))
+
+    def test_task_linked_after_execution_and_quarantine_are_visible(self):
+        task = self.hub.submit('historic', 'fake', 'ignored', str(self.root), 'read_only')
+        self.hub.store.update(task['id'], workspace_quarantined=True)
+        self.hub.store.finish(task['id'], 'succeeded', {'answer': 'ignored'})
+        self.hub.call('link_task', dict(request_id='attach', work_item_id=self.wid, task_id=task['id']))
+        row = self.read()['rows'][0]
+        self.assertEqual((row['task_id'], row['attention']), (task['id'], 'merge_blocked'))
 
     @unittest.skipUnless(seatbelt_available(), 'needs macOS sandbox-exec')
     def test_summary_reads_current_evidence_and_never_runs_acceptance(self):
@@ -188,7 +189,7 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual((page['next_action'], page['totals']['passed_features']), ('confirm', 1))
         self.assertEqual(page['rows'][0]['checks']['tests'], 'passed')
         self.assertIn('独立审核未核实', render_handoff(self.hub, self.wid))
-        self.assertIn('推送主控核对一致', render_handoff(self.hub, self.wid, {
+        self.assertIn('推送主控核对一致', check_observations(self.hub, self.wid, {
             'test': dict(stage_sha=head, ls_remote=head+'\trefs/heads/main')}))
         self.assertEqual(page['rows'][1]['items'], ['i'])
         self.assertTrue(page['rows'][1]['checked_passed'])

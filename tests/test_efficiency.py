@@ -26,6 +26,8 @@ class EfficiencyTest(PausedServiceTestCase):
     def test_roles_missing_times_and_interventions(self):
         wid = ensure_work_item(self.service)
         a = self.sample('one', wid, state='failed')
+        public = self.service.call('get_task', {'task_id': a})
+        self.assertFalse({'slot_started', '_scope_repo'} & public.keys())
         self.sample('fix', wid, relation='rework', target=a)
         self.sample('old', wid, timed=False)
         another = ensure_work_item(self.service, 'other')

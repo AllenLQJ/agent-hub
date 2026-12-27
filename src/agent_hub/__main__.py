@@ -64,12 +64,46 @@ def status(client):
     return {'hub': compare(daemon=health.get('build') or {}), 'agents': agents}
 
 
+def local_inspection(command, argv):
+    """Local read-only helpers never start or contact a daemon."""
+    from .config import data_dir
+    parser = argparse.ArgumentParser(prog='agent-hub ' + command)
+    parser.add_argument('--data-dir', type=Path, default=data_dir())
+    parser.add_argument('--arguments', default='{}', help='JSON 参数，- 从 stdin 读取')
+    args = parser.parse_args(argv)
+    try:
+        arguments = json.loads(sys.stdin.read() if args.arguments == '-' else args.arguments)
+        if not isinstance(arguments, dict):
+            raise ValueError()
+    except ValueError:
+        parser.error('--arguments 需要 JSON 对象')
+    import sqlite3
+    from contextlib import closing
+    from . import efficiency, preflight
+    from .models import HubError
+    path = args.data_dir.resolve() / 'tasks.db'
+    try:
+        if not path.exists() and command == 'preflight':
+            result = preflight.check(None, arguments)
+        else:
+            with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+                db.execute('BEGIN')
+                result = (preflight.check if command == 'preflight' else efficiency.report)(db, arguments)
+    except HubError as error:
+        parser.error(str(error))
+    except (sqlite3.Error, ValueError, TypeError, OSError):
+        parser.error('任务库或输入不可读，未完成核对')
+    print(json.dumps(result, ensure_ascii=False))
+
+
 def main():
+    if sys.argv[1:2] in (['preflight'], ['efficiency']):
+        return local_inspection(sys.argv[1], sys.argv[2:])
     if sys.argv[1:2] == ['deliver']:
         from .deliver import main as deliver
         raise SystemExit(deliver(sys.argv[2:]))
     parser = argparse.ArgumentParser(description='Local Agent Hub')
-    parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'restart', 'rpc', 'show', 'handoff', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine', 'wait', 'wait-quota', 'deliver', 'preflight', 'efficiency'],
+    parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'restart', 'rpc', 'show', 'handoff', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine', 'wait', 'wait-quota', 'deliver'],
                         help='deliver：批次条目的沙箱验收、送审与合入，用法见 agent-hub deliver -h')
     parser.add_argument('tool', nargs='*', metavar='TARGET',
                         help='rpc 工具名；show/clear-quarantine 的目标；wait 的一个或多个 task_id，wait-quota 的一个或多个执行器或额度池（空格或逗号分隔）')
@@ -92,6 +126,7 @@ def main():
     parser.add_argument('--remote-data-dir', help='目标机 Hub 私有数据目录绝对路径')
     parser.add_argument('--remote-platform', choices=['posix', 'darwin', 'linux', 'windows'])
     parser.add_argument('--remote-shell', choices=['posix', 'cmd', 'powershell'])
+    parser.epilog = '本机只读检查：preflight 查重，efficiency 比较耗时。分别用 -h 查看。'
     args = parser.parse_args()
     if args.command in {'rpc', 'show', 'handoff', 'clear-quarantine'} and len(args.tool) > 1:
         parser.error(f'{args.command} 只接受一个目标参数')
@@ -139,25 +174,6 @@ def main():
         parser.error('--arguments 需要 JSON 对象')
     if args.data_dir: os.environ['AGENT_HUB_DATA_DIR'] = args.data_dir
     from .config import data_dir
-    if args.command in {'preflight', 'efficiency'}:
-        import sqlite3
-        from contextlib import closing
-        from . import efficiency, preflight
-        from .models import HubError
-        path = data_dir() / 'tasks.db'
-        try:
-            if not path.exists() and args.command == 'preflight':
-                result = preflight.check(None, arguments)
-            else:
-                with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
-                    db.execute('BEGIN')
-                    result = (preflight.check if args.command == 'preflight' else efficiency.report)(db, arguments)
-        except HubError as error:
-            parser.error(str(error))
-        except (sqlite3.Error, ValueError, TypeError, OSError):
-            parser.error('任务库或输入不可读，未完成核对')
-        print(json.dumps(result, ensure_ascii=False))
-        return
     if args.command == 'prune':
         from .models import HubError
         from .prune import run as prune
@@ -238,6 +254,10 @@ def main():
                                    platform=args.remote_platform or 'posix', shell=args.remote_shell)
             else:
                 client = Client()
+            if args.command == 'handoff' and arguments:
+                from .work_item_summary import check_observations
+                print(check_observations(client, target, arguments))
+                return
             if args.command == 'wait':
                 from .client import wait_for_tasks
                 outcome, tasks = wait_for_tasks(client, wait_ids, args.timeout)
@@ -264,7 +284,7 @@ def main():
                     return
             if args.command == 'handoff':
                 from .work_item_summary import render_handoff
-                print(render_handoff(client, target, arguments))
+                print(render_handoff(client, target))
                 return
             result = (open_dashboard(client, label or None, args.history, args.print_url) if args.command == 'dashboard' else
                       client.stop(drain=args.drain, timeout_seconds=args.timeout) if args.command == 'stop' else
