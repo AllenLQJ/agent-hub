@@ -116,21 +116,25 @@ def _unique_object(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            _bad('checklist 含重复键')
+            _bad('JSON 含重复键')
         result[key] = value
     return result
 
 
 def _reject_constant(value):
-    _bad('checklist 含非法 JSON 常量')
+    _bad('JSON 含非法常量')
 
 
 def _read_checklist(path):
     limit = 1024 * 1024
     try:
-        if not stat.S_ISREG(os.lstat(path).st_mode):
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode):
             _bad('checklist 须为普通文件')
-        with open(path, 'rb') as handle:
+        flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
+        with os.fdopen(os.open(path, flags), 'rb') as handle:
+            if not os.path.samestat(info, os.fstat(handle.fileno())):
+                _bad('checklist 在读取前被替换')
             data = handle.read(limit + 1)
         if len(data) > limit:
             _bad('checklist 超过 1 MiB')
@@ -227,6 +231,9 @@ def _locked(path, wait=time.sleep):
 
 def init_batch(raw, root, replace=False, *, checklists=(), require_coverage=False):
     """Freeze the manifest before dispatch; later runs only read this copy."""
+    if (type(require_coverage) is not bool or not isinstance(checklists, (list, tuple))
+            or any(not isinstance(path, (str, os.PathLike)) for path in checklists)):
+        _bad('checklists 须为路径列表，require_coverage 须为布尔值')
     if checklists:
         if not isinstance(raw, dict):
             _bad('顶层须为对象')
@@ -462,12 +469,16 @@ class Delivery:
 
     def load(self):
         try:
-            self.manifest = json.loads((self.directory / 'manifest.json').read_text(encoding='utf-8'))
+            self.manifest = json.loads((self.directory / 'manifest.json').read_text(encoding='utf-8'),
+                                       object_pairs_hook=_unique_object, parse_constant=_reject_constant)
         except FileNotFoundError:
             raise HubError('NOT_FOUND', '批次清单不存在，请先运行 agent-hub deliver init') from None
         except (ValueError, RecursionError) as error:
             _bad(f'冻结清单 JSON 损坏：{error}')
-        parse_manifest(self.manifest)  # Validate without changing the frozen digest.
+        # A missing frozen default (e.g. core) must never silently downgrade the
+        # policy or produce a KeyError after executing a command.
+        if parse_manifest(self.manifest) != self.manifest:
+            _bad('冻结清单字段不完整或仓库路径已变化，请从可信原件重新初始化')
         if self.manifest['batch'] != self.directory.name:
             _bad('清单与批次目录不一致')
         self.repo, self.stage = self.manifest['repo'], 'refs/heads/' + self.manifest['stage']
@@ -991,7 +1002,8 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # unwind: kill the check, remove its checkout
     try:
         if args.action == 'init':
-            raw = json.loads(Path(args.manifest).read_text(encoding='utf-8'))
+            raw = json.loads(Path(args.manifest).read_text(encoding='utf-8'),
+                             object_pairs_hook=_unique_object, parse_constant=_reject_constant)
             result = init_batch(raw, data_dir(), args.replace, checklists=args.checklist,
                                 require_coverage=args.require_coverage)
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -1003,7 +1015,7 @@ def main(argv=None):
         else:
             report = Delivery(Client(), data_dir(), args.batch, args.item, args.timeout, lease).run(
                 args.task, args.commit, args.land)
-    except (HubError, OSError, ValueError, subprocess.SubprocessError) as error:
+    except (HubError, OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
         payload = error.payload() if isinstance(error, HubError) else {'code': type(error).__name__,
                                                                       'message': redact(error)[:300]}
         print(json.dumps({'error': payload}, ensure_ascii=False))

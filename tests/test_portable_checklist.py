@@ -1,4 +1,5 @@
 import io
+import os
 import json
 import tempfile
 import unittest
@@ -95,6 +96,18 @@ class PortableChecklist(unittest.TestCase):
                 deliver.init_batch(dict(self.raw, features=inline), self.root, checklists=[first])
         self.assertFalse(self.directory.exists())
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX links and FIFOs')
+    def test_only_explicit_regular_files(self):
+        path = self.file()
+        alias = self.root / 'alias'
+        alias.symlink_to(path)
+        pipe = self.root / 'pipe'
+        os.mkfifo(pipe)
+        for invalid in (alias, pipe):
+            with self.assertRaises(HubError):
+                deliver.init_batch(self.raw, self.root, checklists=[invalid])
+        self.assertFalse(self.directory.exists())
+
     def test_frozen_evidence(self):
         raw = dict(self.raw, features=[self.feature])
         deliver.init_batch(raw, self.root)
@@ -121,10 +134,12 @@ class PortableChecklist(unittest.TestCase):
     def test_corrupt(self):
         deliver.init_batch(self.raw, self.root)
         frozen = json.loads(self.path.read_text())
+        incomplete = json.loads(self.path.read_text())
+        del incomplete['items'][0]['core']
         del frozen['repo']
         with patch.object(deliver.Delivery, 'advance') as advance, \
                 patch.object(deliver.Delivery, 'check_features') as check:
-            for content in (json.dumps(frozen), '{', 'null'):
+            for content in (json.dumps(frozen), json.dumps(incomplete), '{', 'null'):
                 self.path.write_text(content)
                 self.assertEqual(self.cli('run', 'demo', 'a', '--commit', self.head, '--land'), 3)
                 self.assertEqual(self.cli('verify', 'demo'), 3)
