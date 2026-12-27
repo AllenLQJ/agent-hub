@@ -260,7 +260,7 @@ class SchedulerMixin:
                 # cannot treat a task as lost in the gap before the thread exists.
                 self.active[task['id']] = dict(agent=agent, workspace=workspace_id, shared=shared,
                                                cancel=cancel, thread=worker, launched_at=launched_at,
-                                               review=is_review(task))
+                                               review=is_review(task), work_item_id=task.get('work_item_id'))
                 capacity.started(task)
                 self._watch_launched[task['id']] = launched_at
                 used_agents[agent] += 1
@@ -270,14 +270,14 @@ class SchedulerMixin:
                     exclusive.add(workspace_id)
                 try:
                     # The model that actually runs it: cross-family review depends on this, not on later config.
-                    self.store.update(task['id'], state='running',
+                    self.store.update(task['id'], state='running', slot_started=time.time(),
                                       model=getattr(self.adapters[task['agent']], 'model', None))
                     worker.start()
                 except Exception:
                     if worker.ident is None:
                         self.active.pop(task['id'], None)
                         if self.store.get(task['id'])['state'] == 'running':
-                            self.store.update(task['id'], state='queued')
+                            self.store.update(task['id'], state='queued', slot_started=None)
                         if self.store.get(task['id'])['state'] != 'running':
                             self._clear_watch(task['id'])
                     raise

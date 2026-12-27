@@ -490,7 +490,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         return self.nodes.artifact(**args)
 
     def _tool_create_work_item(self, arguments):
-        if set(arguments) - {'request_id', 'title', 'acceptance'}:
+        if set(arguments) - {'request_id', 'title', 'acceptance', 'batch_policy'}:
             raise HubError('INVALID_ARGUMENT', 'create_work_item 参数不正确')
         return self.work_items.create(**arguments)
 
@@ -582,7 +582,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         workspace = str(task.get('cwd') or task.get('workspace') or '')
         normalized = normalize_activity(activity, workspace, force_provenance='controller_reported')
         receipt = self.store.record_activity(request_id, task_id, event_id, normalized)
-        if (self.review_limits['max_pending'] and task.get('review_required')
+        if (task.get('review_required')
                 and normalized.get('operation_id') == 'attention.resolved' and normalized.get('status') == 'completed'):
             self.scheduler_wakeup.set()
         return receipt
@@ -779,7 +779,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         return {'enforced_by': 'unknown', 'enforced': False, 'allows_write': None}
 
     def public(self, task):
-        result = {k: v for k, v in task.items() if k not in {'prompt', 'resume_session'}}
+        result = {k: v for k, v in task.items() if k not in {'prompt', 'resume_session', 'slot_started'}}
         result['permissions'] = self.response_permissions(task)
         stored = result.get('result')
         if isinstance(stored, dict) and isinstance(stored.get('permissions'), dict):

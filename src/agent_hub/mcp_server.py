@@ -81,11 +81,14 @@ def list_agents(verbose: bool = False) -> dict:
 
 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
-def create_work_item(request_id: str, title: str = '工作项', acceptance: dict | None = None) -> dict:
+def create_work_item(request_id: str, title: str = '工作项', acceptance: dict | None = None,
+                     batch_policy: dict | None = None) -> dict:
     """创建稳定协作工作项容器（work_item_id），独立于验收 attempt / Verification.root_id。
 
     可选 acceptance：软件看板可用 software_dashboard（tests/ui/review 三条 required content_review），
     普通对话可用 {'policy':'no_extra'}。开发/返修派发默认继承；审核任务不继承。
+    可选 batch_policy 如 {"capacity":3,"reserve":1,"max_pending":2,"category":"backend"}。
+    批内为只读审核留位，待审上限仅计 review_required 开发。类别用于本机历史比较。创建后不可修改。
     公开派发开发、审核、返修前须先创建并携带同一 work_item_id。刷新 MCP 工具列表后可见本工具。
     """
     args = {k: v for k, v in locals().items() if v is not None}

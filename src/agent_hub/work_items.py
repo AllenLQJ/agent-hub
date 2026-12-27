@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import deque
 import hashlib
 import json
+import re
 import time
 import uuid
 
@@ -12,6 +13,22 @@ from .models import HubError
 RELATIONS = frozenset({'root', 'development', 'review', 'rework', 'continuation', 'switch', 'linked'})
 REVIEW_LIKE = frozenset({'review', 'rework'})
 DEFAULT_TITLE = '工作项'
+
+
+def validate_batch_policy(raw):
+    """An immutable, opt-in budget for one work item. Never grants global capacity."""
+    if (not isinstance(raw, dict) or not raw
+            or set(raw) - {'category', 'capacity', 'reserve', 'max_pending'}):
+        raise HubError('INVALID_ARGUMENT', 'batch_policy 只支持 category、capacity、reserve、max_pending')
+    if 'category' in raw and (not isinstance(raw['category'], str)
+                              or not re.fullmatch(r'[\w][\w.-]{0,63}', raw['category'])):
+        raise HubError('INVALID_ARGUMENT', 'category 须为 1–64 位的任务类别，使用文字、数字、下划线、点或连字符')
+    for key, low, high in (('capacity', 1, 32), ('reserve', 0, 31), ('max_pending', 0, 10000)):
+        if key in raw and (type(raw[key]) is not int or not low <= raw[key] <= high):
+            raise HubError('INVALID_ARGUMENT', f'batch_policy.{key} 须为 {low}–{high} 的整数')
+    if raw.get('reserve', 0) >= raw.get('capacity', 1):
+        raise HubError('INVALID_ARGUMENT', '设置审核预留须同时指定 capacity，并至少为普通任务保留一个位置')
+    return dict(raw)
 
 
 class WorkItems:
@@ -51,7 +68,7 @@ class WorkItems:
                        (request_id, digest, json.dumps(response, ensure_ascii=False)))
             return response
 
-    def create(self, request_id, title=DEFAULT_TITLE, acceptance=None):
+    def create(self, request_id, title=DEFAULT_TITLE, acceptance=None, batch_policy=None):
         if not isinstance(title, str) or not 0 < len(title) <= 500 or '\x00' in title:
             raise HubError('INVALID_ARGUMENT', 'title 需要非空字符串，最多 500 字符')
         from .verification import validate
@@ -59,6 +76,9 @@ class WorkItems:
         payload = {}
         if acceptance is not None:
             payload['acceptance'] = acceptance
+        # Keep the exact pre-policy request digest and receipt for existing clients.
+        options = {} if batch_policy is None else {'batch_policy': validate_batch_policy(batch_policy)}
+        payload.update(options)
 
         def apply(db):
             now = time.time()
@@ -66,9 +86,9 @@ class WorkItems:
             db.execute('INSERT INTO work_items(id,title,created,updated,data) VALUES (?,?,?,?,?)',
                        (ident, title, now, now, json.dumps(payload, ensure_ascii=False)))
             return dict(work_item_id=ident, title=title, created=now, updated=now,
-                        acceptance=acceptance)
+                        acceptance=acceptance, **options)
 
-        return self._request(request_id, dict(tool='create_work_item', title=title, acceptance=acceptance), apply)
+        return self._request(request_id, dict(tool='create_work_item', title=title, acceptance=acceptance, **options), apply)
 
     def get(self, work_item_id):
         if not isinstance(work_item_id, str) or not work_item_id:

@@ -1,5 +1,6 @@
 """Optional review capacity and per-work-item admission control. Never grants acceptance."""
 from collections import Counter, defaultdict
+import json
 
 from .models import DEFAULT_PER_AGENT_CONCURRENCY, HubError
 from .store import WORKER_HELD_STATES
@@ -24,6 +25,29 @@ def review_options(raw, total, per_agent):
 
 def is_review(task):
     return task.get('work_relation') == 'review' and task.get('mode') == 'read_only'
+
+
+def batch_policies(db, work_items):
+    """Fetch only the immutable budgets of batches with work in this pass."""
+    ids = list(work_items)
+    result = {}
+    for start in range(0, len(ids), 400):
+        group = ids[start:start + 400]
+        marks = ','.join('?' for _ in group)
+        for wid, raw in db.execute(f"""
+                SELECT id, json_extract(data, '$.batch_policy')
+                FROM work_items WHERE id IN ({marks})""", group):
+            if raw:
+                result[wid] = json.loads(raw)
+    return result
+
+
+def effective_limits(policy, concurrency, global_pending):
+    """Intersect independent ceilings. A reduced daemon limit must still allow a writer."""
+    cap = min(policy.get('capacity', concurrency), concurrency)
+    reserve = min(policy.get('reserve', 0), max(0, cap - 1))
+    limits = (global_pending, policy.get('max_pending', 0))
+    return dict(capacity=cap, reserve=reserve, max_pending=min(filter(None, limits), default=0))
 
 
 def controller_resolutions(db, task_ids):
@@ -96,20 +120,37 @@ class ReviewCapacity:
         self.agent_limits = service.per_agent_concurrency
         self.used = Counter(t['agent'] for t in service.active.values() if not t.get('review'))
         self.total = sum(self.used.values())
+        self.active = Counter(t.get('work_item_id') for t in service.active.values())
+        self.ordinary = Counter(t.get('work_item_id') for t in service.active.values() if not t.get('review'))
+        self.limits = {}
         self.pending = defaultdict(set)
-        if self.options['max_pending']:
-            items = {t['work_item_id'] for t in queued if t.get('review_required')}
-            if items:
-                with service.store.connection() as db:
-                    db.execute('BEGIN')
-                    self.pending = pending_development(db, items)
+        items = {t['work_item_id'] for t in queued if t.get('work_item_id')}
+        if items:
+            with service.store.connection() as db:
+                db.execute('BEGIN')
+                policies = batch_policies(db, items)
+                self.limits = {wid: effective_limits(p, service.concurrency, self.options['max_pending'])
+                               for wid, p in policies.items()}
+                marked = {t['work_item_id'] for t in queued if t.get('review_required')
+                          and self._max_pending(t['work_item_id'])}
+                if marked:
+                    self.pending = pending_development(db, marked)
+
+    def _max_pending(self, wid):
+        return self.limits.get(wid, self.options)['max_pending']
 
     def wait_reason(self, task):
+        wid = task.get('work_item_id')
+        limits = self.limits.get(wid)
+        if limits and self.active[wid] >= limits['capacity']:
+            return '批次并发已达上限'
         if is_review(task):
             return None
-        if self.options['max_pending'] and task.get('review_required'):
-            if len(self.pending[task['work_item_id']]) >= self.options['max_pending']:
-                return '工作项待审已达上限，等待审核或主控处置'
+        pending = self._max_pending(wid)
+        if task.get('review_required') and pending and len(self.pending[wid]) >= pending:
+            return '工作项待审已达上限，等待审核或主控处置'
+        if limits and self.ordinary[wid] >= limits['capacity'] - limits['reserve']:
+            return '已为本批次只读审核预留并发'
         if self.options['reserve'] and self.total >= self.global_limit:
             return '已为审核预留全局并发'
         agent = task['agent']
@@ -119,7 +160,10 @@ class ReviewCapacity:
         return None
 
     def started(self, task):
+        wid = task.get('work_item_id')
+        self.active[wid] += 1
         if not is_review(task):
+            self.ordinary[wid] += 1
             self.total += 1
             self.used[task['agent']] += 1
         if task.get('review_required'):

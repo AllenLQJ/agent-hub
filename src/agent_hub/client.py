@@ -283,7 +283,7 @@ class Client:
                 raise HubError('INVALID_CONNECTION', '无法确认后台实例 PID') from exc
             return None
 
-    def create_work_item(self, request_id, title='工作项', acceptance=None):
+    def create_work_item(self, request_id, title='工作项', acceptance=None, *, batch_policy=None):
         """Create a stable collaboration container; prefer this before dispatch.
 
         acceptance templates: software_dashboard_acceptance() / conversation_acceptance()
@@ -292,6 +292,8 @@ class Client:
         args = dict(request_id=request_id, title=title)
         if acceptance is not None:
             args['acceptance'] = acceptance
+        if batch_policy is not None:
+            args['batch_policy'] = batch_policy
         return self.call('create_work_item', args)
 
     def work_item(self, work_item_id, controller_id=None, controller_epoch=None):
