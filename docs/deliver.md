@@ -13,6 +13,8 @@ python -m agent_hub deliver verify <批次> [--controller-id <ID> --controller-e
 
 ## 清单
 
+多批复用同一组用户动作可在 `init` 时重复传 `--checklist <文件>`。可选 `--require-coverage` 在冻结前检查条目覆盖。批内留位、清单格式、`handoff --json` 与 `report` 的完整示例见[按批次控制并发和复盘](batch-reports.md)。
+
 ```json
 {"batch": "b1", "repo": "/abs/repo", "stage": "stage/b1", "work_item_id": "<工作项 ID>",
  "items": [{"id": "i1", "base": "<40 位 SHA>", "allow": ["src/"], "checks": ["npm test"],

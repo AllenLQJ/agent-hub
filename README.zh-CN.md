@@ -65,6 +65,8 @@ uv pip install --python .venv/bin/python -e .
 
 接管前可运行 `python -m agent_hub handoff <工作项 ID>`，或调用本机 MCP 的 `get_work_item_summary` 查看所有任务链、未解决审核、功能验收和下一个动作。只读查询不会接管。单链详情仍用 `get_work_item(task_id=...)`。批量交付支持[功能清单与当前头重验](docs/deliver.md#按用户动作联合验收)。
 
+每批可在创建工作项时设置 `batch_policy`，为批内审核留位并限制待审数量。复用功能验收清单用 `deliver init batch.json --checklist navigation.json --require-coverage`。用 `handoff <工作项 ID> --json` 导出交接，`report <工作项 ID>` 或本机 `get_batch_report` 查看耗时、返工及同类历史表现。样本不足时不给选模建议，模型由主控选择。详见[按批次控制并发和复盘](docs/batch-reports.md)。
+
 ```powershell
 .\.venv\Scripts\python.exe -m agent_hub status
 .\.venv\Scripts\python.exe -m agent_hub mcp

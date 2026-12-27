@@ -13,6 +13,7 @@ Before the first dispatch of a session, call `list_agents` for availability, mod
 
 ### 2. Create a work item and claim it
 - `submit_task` requires `work_item_id`. Call `create_work_item` with a unique `request_id`, a title and optional acceptance criteria. One requirement = one work item; coding, review, rework and acceptance all hang under it.
+- Optional `batch_policy={"capacity":3,"reserve":1,"max_pending":2,"category":"navigation"}` on creation limits this work item to three slots, with one reserved within the batch for read-only review. Mark review-required developers explicitly. Use stable, non-sensitive category names. Omit the policy for older servers.
 - Call `claim_controller` with `request_id`, `task_id=<work_item_id>` and your `controller_id`. The lease covers the whole work item. Pass `controller_id` and `controller_epoch` on every later dispatch and mutation.
 - `link_task` attaches an earlier standalone task to the work item.
 
@@ -33,6 +34,7 @@ Before the first dispatch of a session, call `list_agents` for availability, mod
 - `succeeded` means the executor finished, not that the work or the review passed. Read the answer.
 - `get_work_item` omits event bodies and `get_events` pages stop at about 32 KB; carry `next_seq` forward. Do not pull either in full unless you need the detail.
 - On a local Hub, `get_work_item_summary(work_item_id=...)` reads the entire work item across attempts. Start with `totals`, `recommendation` and the first rows. Follow `next_cursor` as `cursor` until null. On `SUMMARY_CHANGED`, start over. It neither takes a lease nor runs checks.
+- Local `get_batch_report(work_item_id=...)` returns measured overlap, queue time, explicit rework and advisory first-review comparisons. Check missing evidence and quota before choosing a model. The CLI equivalents are `report <work_item_id>` for timing and `handoff <work_item_id> --json` for all handoff pages.
 - When a review backlog limit is configured, mark new core development with `review_required=true`. Dispatch the read-only review separately after development finishes. This flag never approves or sends a review.
 
 ### 5. Pin the SHA, check, review

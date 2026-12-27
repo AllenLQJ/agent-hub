@@ -69,6 +69,8 @@ Optional review reservations are off by default. Add `"review":{"reserve":1,"per
 
 Run `python -m agent_hub handoff <work_item_id>` or call the local `get_work_item_summary` MCP tool to inspect all task chains, unresolved reviews and SHA-bound feature checks before taking over. Existing `get_work_item(task_id=...)` callers still receive a single attempt chain. Use `python -m agent_hub deliver verify <batch>` to recheck declared scenarios on the current stage head.
 
+For a single batch, create a work item with optional `batch_policy={"capacity":3,"reserve":1,"max_pending":2,"category":"navigation"}`. Mark the development tasks requiring review with `review_required=true`. Reuse trusted checks with `deliver init batch.json --checklist navigation.json --require-coverage`. Export all handoff pages with `handoff <work_item_id> --json`. Use `report <work_item_id>` or local `get_batch_report` for timing, explicit reworks and a historical model comparison. Advice never switches models. See [batch controls, evidence and sampling rules](docs/batch-reports.md).
+
 ```powershell
 .\.venv\Scripts\python.exe -m agent_hub status
 .\.venv\Scripts\python.exe -m agent_hub mcp

@@ -9,6 +9,7 @@
 - `src/agent_hub/scheduler.py`：后台调度器与看门狗（并发槽位、工作区互斥/只读共享、卡死告警与取消）
 - `src/agent_hub/verification.py`：独立验收与主控租约（`claim` / `epoch` 围栏、锁重解析、验收报告）
 - `src/agent_hub/work_items.py`：工作项聚合与谱系关联（成员绑定、跨工作项冲突拦截）
+- `src/agent_hub/review_queue.py`、`src/agent_hub/batch_timing.py`、`src/agent_hub/batch_report.py` 分别处理审核容量、任务计时与同类历史比较，使用示例见 `docs/batch-reports.md`。
 - `src/agent_hub/workspaces.py`：Git worktree 隔离与宿主侧安全 git 包装（diff 收集、合并检查、防注入）
 - `src/agent_hub/workspace_integrity.py`：分支引用完整性校验（基线快照比对、`ref_integrity` 与 `merge_blocked`）
 - `src/agent_hub/gateway.py`：HubGateway v1 协议契约、参数校验、脱敏与结果投影

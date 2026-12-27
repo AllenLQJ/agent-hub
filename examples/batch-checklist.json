@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "features": [
+    {
+      "id": "navigation.explicit-target",
+      "items": ["open-link", "restore"],
+      "action": "先保存上次浏览位置，再从搜索结果打开指定位置",
+      "expected": "优先打开第 2 张表的 B1",
+      "counterexample": "上次浏览的是第 5 张表，恢复状态覆盖了链接目标",
+      "checks": ["sh tests/open-link-over-restore.sh"]
+    }
+  ]
+}

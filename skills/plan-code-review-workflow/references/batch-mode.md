@@ -10,6 +10,7 @@
 - **建暂存分支**：`git branch stage/<batch> <基线SHA>`。
 - **组合验收**。多个条目共同实现用户动作时，在 `features` 冻结编号、动作、涉及的条目和联合命令。组件可先进入集成分支。尚未齐备的功能不能算通过。
 - **审核容量**。启用待审上限时给核心开发传 `review_required=true`。预留合格的只读审核执行器，先处理已完成的候选。返工用 `rework` 或续接，保留与原任务的明确关系。
+- **批次设置**。需要两路开发及一个批内审核位置时，创建工作项可传 `batch_policy={"capacity":3,"reserve":1,"max_pending":2,"category":"navigation"}`。类别用真实的同类任务标签。其他工作项仍可用空闲容量。复用已审核的功能文件时给 `deliver init` 加 `--checklist <文件>`，需要每项均有关联场景时加 `--require-coverage`。
 
 ## 单条目循环
 
@@ -47,6 +48,7 @@
 
 - **写法**：`record_activity(task_id=<批次根任务>, activity={"kind": "system", "title": "batch-checkpoint:<item>:<stage>", "text": <JSON>}, controller_id=..., controller_epoch=...)`。JSON 含：请求键、完整请求参数、任务 ID、模型家族、B/C、证据、返工次数、已用和预留预算、下一步。
 - **只读交接**。在本机先读 `get_work_item_summary(work_item_id=...)` 或 `python -m agent_hub handoff <工作项 ID>`，核对全项成员、待审、旧失败、缺失场景、实际集成提交和当前 stage。摘要不能代替检查点里的原始请求。
+- **批次复盘**。运行 `python -m agent_hub handoff <工作项 ID> --json` 导出全部分页。用 `get_batch_report` 或 `python -m agent_hub report <工作项 ID>` 查看审核排队、并行重叠、返工和同类首审统计。没有串行对照时不推算节省时间。历史建议不触发派发，仍须核实额度与家族独立性。
 - **先查后派**：新会话先用 `get_events(task_id=<批次根任务>, after_seq=0, limit=200)` 按 `next_seq` 翻页至 `events` 为空，筛选 `data.title` 以 `batch-checkpoint:` 开头的 activity 事件读出全部 checkpoint（不用 `get_work_item(include_events=true)`，因其每个 attempt 只带最新 20 条事件，易被工具事件挤掉早先的 checkpoint），再查任务状态。有结果就复用；只有意图没有结果，就按 checkpoint 里的**原样参数**重放同一请求键（Hub 已受理则返回原任务，等于对账）。禁止改参数或换键；遇到 `REQUEST_CONFLICT` 就停。（Hub 的幂等摘要包含 prompt 全文，措辞一变就冲突。）
 - **接管**：确认旧会话已关闭 → `claim_controller(task_id=<work_item_id>, ...)` 取得新 epoch → 核对 stage 头等于最新 checkpoint 记录的值。旧主控的 epoch 失效后，无论是 `submit_task` 派发新任务还是 `record_activity` 等写入都会被 Hub 拒绝（`CONTROLLER_STALE`）；同一 `request_id` 且内容相同的重放仍直接返回原任务用于对账。
 - **结果不明**：保留原任务 ID，只查证，不重发。仅实现 `reconcile` 的适配器可用 `reconcile_task`，内置 Muse 和 SSH Remote 须人工核对。
