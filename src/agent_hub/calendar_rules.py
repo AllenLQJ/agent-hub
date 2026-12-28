@@ -1,14 +1,14 @@
-"""Calendar slot rules for weekly timezone-aware schedules."""
+"""Calendar slot rules for weekly and daily timezone-aware schedules."""
 
 from datetime import date, datetime, time, timedelta, timezone
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-__all__ = ["latest_slot"]
+__all__ = ["latest_daily_slot", "latest_slot"]
 
 _HHMM_RE = re.compile(r"([0-9]{2}):([0-9]{2})")
+_DAY = timedelta(days=1)
 _WEEK = timedelta(days=7)
-_MIN_STEP_DATE = date.min + _WEEK
 
 
 def _parse_at(at: str) -> time:
@@ -48,6 +48,43 @@ def _resolve_local_slot(
     return roundtrip, utc_dt
 
 
+def _resolve_inputs(
+    now: datetime, at: str, zone: str
+) -> tuple[time, ZoneInfo, datetime, datetime]:
+    if not isinstance(now, datetime) or now.tzinfo is None or now.tzinfo.utcoffset(now) is None:
+        raise ValueError("now must be a timezone-aware datetime")
+    slot_time = _parse_at(at)
+    tz = _resolve_zone(zone)
+
+    try:
+        now_utc = now.astimezone(timezone.utc)
+        local_now = now_utc.astimezone(tz)
+    except OverflowError as exc:
+        raise ValueError("now is out of representable range for zone") from exc
+
+    return slot_time, tz, now_utc, local_now
+
+
+def _find_latest_slot(
+    now_utc: datetime,
+    start_day: date,
+    step: timedelta,
+    slot_time: time,
+    tz: ZoneInfo,
+) -> datetime:
+    min_step_date = date.min + step
+    day = start_day
+    while True:
+        resolved = _resolve_local_slot(day, slot_time, tz)
+        if resolved is not None:
+            candidate, candidate_utc = resolved
+            if candidate_utc <= now_utc:
+                return candidate
+        if day < min_step_date:
+            raise ValueError("no valid slot within supported date range")
+        day -= step
+
+
 def latest_slot(now: datetime, weekday: int, at: str, zone: str) -> datetime:
     """Return the latest weekly wall-clock slot in ``zone`` not after ``now``.
 
@@ -58,30 +95,29 @@ def latest_slot(now: datetime, weekday: int, at: str, zone: str) -> datetime:
     - Non-existent DST spring-forward times are skipped to an earlier week.
     - Ambiguous DST fall-back times resolve to their first occurrence (``fold=0``).
     """
-    if not isinstance(now, datetime) or now.tzinfo is None or now.tzinfo.utcoffset(now) is None:
-        raise ValueError("now must be a timezone-aware datetime")
     if isinstance(weekday, bool) or not isinstance(weekday, int) or not 1 <= weekday <= 7:
         raise ValueError(f"weekday must be an ISO integer 1..7: {weekday!r}")
-    slot_time = _parse_at(at)
-    tz = _resolve_zone(zone)
-
-    try:
-        now_utc = now.astimezone(timezone.utc)
-        local_now = now_utc.astimezone(tz)
-    except OverflowError as exc:
-        raise ValueError("now is out of representable range for zone") from exc
+    slot_time, tz, now_utc, local_now = _resolve_inputs(now, at, zone)
 
     # Start up to one day ahead to catch midnight fall-back slots whose first
     # occurrence already elapsed before local_now's wall date.
-    anchor = local_now.date() + timedelta(days=1) if local_now.date() < date.max else date.max
-    day = anchor - timedelta(days=(anchor.isoweekday() - weekday) % 7)
+    anchor = local_now.date() + _DAY if local_now.date() < date.max else date.max
+    start_day = anchor - timedelta(days=(anchor.isoweekday() - weekday) % 7)
+    return _find_latest_slot(now_utc, start_day, _WEEK, slot_time, tz)
 
-    while True:
-        resolved = _resolve_local_slot(day, slot_time, tz)
-        if resolved is not None:
-            candidate, candidate_utc = resolved
-            if candidate_utc <= now_utc:
-                return candidate
-        if day < _MIN_STEP_DATE:
-            raise ValueError("no valid slot within supported date range")
-        day -= _WEEK
+
+def latest_daily_slot(now: datetime, at: str, zone: str) -> datetime:
+    """Return the latest daily wall-clock slot in ``zone`` not after ``now``.
+
+    - ``now`` must be a timezone-aware ``datetime``.
+    - ``at`` must strictly match ``HH:MM`` (00:00..23:59).
+    - ``zone`` is resolved via ``zoneinfo.ZoneInfo``.
+    - Non-existent DST spring-forward times are skipped to an earlier day.
+    - Ambiguous DST fall-back times resolve to their first occurrence (``fold=0``).
+    """
+    slot_time, tz, now_utc, local_now = _resolve_inputs(now, at, zone)
+
+    # Start up to one day ahead to catch midnight fall-back slots whose first
+    # occurrence already elapsed before local_now's wall date.
+    start_day = local_now.date() + _DAY if local_now.date() < date.max else date.max
+    return _find_latest_slot(now_utc, start_day, _DAY, slot_time, tz)
