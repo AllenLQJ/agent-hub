@@ -1,0 +1,150 @@
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import Mock
+
+from agent_hub.automation import Center, read_jobs, read
+from agent_hub.automation_runtime import Runtime, SAMPLE, validate
+
+JOB = dict(id='weekly-training', recipe='training', enabled=True, provider='codex',
+           weekday=7, at='21:00', zone='Asia/Shanghai', max_attempts=3, billing='subscription-only')
+SUNDAY = datetime(2027, 1, 3, 13, tzinfo=timezone.utc)
+ANSWER = {'观察': '本周有两天完成训练', '比较与局限': '仅两周数据不足以判断趋势', '下周建议': '在同等条件下继续记录'}
+
+
+class CenterTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.path = self.root / 'manifest.md'
+        self.write(JOB)
+        self.rt = Mock()
+        self.rt.programs.return_value = ['safe']
+        self.rt.fetch.side_effect = lambda: dict(SAMPLE, snapshot='a'*64)
+        self.rt.analyze.return_value = ANSWER
+        self.rt.publish.return_value = 'done'
+        self.center = Center(self.root, self.path, self.rt)
+        self.approve()
+
+    def write(self, *jobs):
+        self.path.write_text('Title\n```json\n' + json.dumps(jobs) + '\n```\n', encoding='utf-8')
+
+    def approve(self):
+        self.center.approve(self.center.fingerprint(read_jobs(self.path)), SUNDAY - timedelta(days=2))
+
+    def tick(self, now=SUNDAY):
+        return self.center.rows(now, tick=True)[0]['status']
+
+    def test_activation_catch_up_once(self):
+        self.assertEqual(self.tick(SUNDAY - timedelta(seconds=1)), 'idle')
+        self.assertEqual(self.tick(SUNDAY + timedelta(days=2)), 'done')
+        self.assertEqual(self.tick(), 'done')
+        self.rt.publish.assert_called_once_with('a'*64, ANSWER)
+        self.rt.analyze.assert_called_once_with('codex', SAMPLE)
+        self.assertNotIn(ANSWER['观察'], (self.root / 'events.jsonl').read_text())
+        self.assertEqual(self.tick(SUNDAY + timedelta(days=7)), 'done')
+        self.assertEqual(self.rt.publish.call_count, 2)
+
+    def test_reject_unapproved(self):
+        for job in [dict(JOB, command='anything'), dict(JOB, provider='gemini'),
+                    dict(JOB, provider='claude'), dict(JOB, enabled=1), dict(JOB, max_attempts=5),
+                    dict(JOB, at='24:00'), dict(JOB, billing='api'), dict(JOB, id='../x')]:
+            self.write(job)
+            with self.assertRaises((ValueError, PermissionError)):
+                self.tick()
+        self.write(JOB, JOB)
+        with self.assertRaises(ValueError):
+            self.tick()
+        self.write(dict(JOB, at='22:00'))
+        with self.assertRaises(PermissionError):
+            self.tick()
+        self.rt.fetch.assert_not_called()
+
+    def test_changed_before_publish(self):
+        def changed(*_):
+            self.rt.programs.return_value = ['replaced']
+            return ANSWER
+        self.rt.analyze.side_effect = changed
+        self.assertEqual(self.tick(), 'retry')
+        self.rt.publish.assert_not_called()
+
+    def test_empty(self):
+        self.rt.fetch.side_effect = lambda: None
+        self.assertEqual(self.tick(), 'empty')
+        self.rt.analyze.assert_not_called()
+        self.rt.publish.assert_not_called()
+
+    def test_restart_recovery(self):
+        self.rt.publish.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        self.assertEqual(self.tick(), 'running')
+        self.rt.fetch.side_effect = lambda: None
+        self.assertEqual(self.tick(SUNDAY + timedelta(hours=1)), 'empty')
+        self.assertEqual(self.rt.publish.call_count, 1)
+
+    def test_retry_limits(self):
+        self.rt.analyze.side_effect = RuntimeError('private text')
+        for minutes, expected in [(0, 'retry'), (2, 'retry'), (15, 'retry'), (46, 'failed'), (80, 'failed')]:
+            self.assertEqual(self.tick(SUNDAY + timedelta(minutes=minutes)), expected)
+        self.assertEqual(self.rt.analyze.call_count, 3)
+        self.assertNotIn('private text', (self.root / 'events.jsonl').read_text())
+        self.assertEqual(read(self.root / 'weekly-training.state')['attempts'], 3)
+
+    def test_disabled_and_demo(self):
+        self.write(dict(JOB, enabled=False), dict(JOB, id='other', recipe='demo', provider='gemini'))
+        self.approve()
+        self.tick()
+        self.rt.analyze.assert_called_once_with('gemini', SAMPLE)
+        self.rt.fetch.assert_not_called()
+        self.rt.publish.assert_not_called()
+
+    def test_output_guard(self):
+        for bad in ['xx', 'https://example.org', 'a\nb'*5, 'kb: inline injection', '<HTML> link']:
+            with self.assertRaises(ValueError):
+                validate(dict(ANSWER, 观察=bad))
+
+    def test_auth_guard(self):
+        r = Runtime(self.root)
+        r.quota = Mock()
+        r._run = Mock(return_value='Logged in using API key')
+        with self.assertRaises(PermissionError):
+            r.analyze('codex', SAMPLE)
+        self.assertEqual(r._run.call_count, 1)
+        with self.assertRaises(PermissionError):
+            r.analyze('gemini', {'private': 1})
+
+    def test_cli_protocol(self):
+        r = Runtime(self.root)
+        r.quota = Mock()
+        warning = dict(type='item.completed', item=dict(type='error', severity='warning'))
+        ok = dict(type='item.completed', item=dict(type='agent_message', text=json.dumps(ANSWER)))
+        complete = dict(type='turn.completed')
+        for prefix, expect in [(warning, True), (dict(item=dict(type='command_execution')), False),
+                               (dict(type='turn.failed'), False)]:
+            events = '\n'.join(json.dumps(x) for x in (prefix, ok, complete))
+            r._run = Mock(side_effect=['Logged in using ChatGPT', events])
+            if expect:
+                self.assertEqual(r.analyze('codex', SAMPLE), ANSWER)
+            else:
+                with self.assertRaises((ValueError, RuntimeError)):
+                    r.analyze('codex', SAMPLE)
+
+    def test_quota_denied(self):
+        r = Runtime(self.root)
+        r.quota = Mock(side_effect=PermissionError)
+        r._run = Mock()
+        with self.assertRaises(PermissionError):
+            r.analyze('codex', SAMPLE)
+        r._run.assert_not_called()
+
+    def test_receipt(self):
+        r = Runtime(self.root)
+        r._run = Mock(return_value='not verified')
+        with self.assertRaises(RuntimeError):
+            r.publish('a'*64, ANSWER)
+        r._run.return_value = '已核实推送，新增 2 场，修正 0 场'
+        self.assertEqual(r.publish('a'*64, ANSWER), 'done')
