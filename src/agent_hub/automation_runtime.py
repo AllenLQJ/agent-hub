@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .client import Client
 from .processes import terminate_tree
+from .review_batch import validate_batch
 
 REPLAYED = object()
 FIELDS = ('观察', '比较与局限', '下周建议')
@@ -50,15 +51,28 @@ def fingerprint(path):
     return [str(path), h.hexdigest()]
 
 
+class ReviewRejected(RuntimeError):
+    pass
+
+
 class Runtime:
     def __init__(self, home):
         self.home = home
         self.bin = home / '.local/bin'
+        self.service = home / 'kb/tools/fee_service.py'
+        self.policy = home / '.agent-hub/automation/daily/policy.txt'
         self.bridge = home / '.local/share/opengym-mbp/automation/autosync.py'
 
     def programs(self, job):
         paths = [Path(__file__), Path(__file__).with_name('automation.py'),
                  Path(__file__).with_name('calendar_rules.py')]
+        if job['recipe'] == 'reconcile':
+            paths += [Path(__file__).with_name('review_batch.py'), self.policy, self.service]
+            paths += [self.service.with_name(name + '.py') for name in
+                      ('fee_review', 'fee_match', 'fee_signals', 'fee_mail', 'personal_fees')]
+            if (self.policy.stat().st_mode & 0o077 or any(p.is_symlink() for p in paths)
+                    or self.service.resolve() != self.service):
+                raise PermissionError('private review tools required')
         if job['recipe'] == 'training':
             paths += [self.bridge, self.bridge.with_name('weekly.py')]
             if any(stat.S_IMODE(p.lstat().st_mode) & 0o077 for p in paths[-2:]):
@@ -76,7 +90,9 @@ class Runtime:
         return [fingerprint(p) for p in paths]
 
     def _run(self, argv, data='', timeout=300):
-        if argv[0] not in {str(self.bin / 'codex'), str(self.bin / 'agy'), str(self.bridge)}:
+        service_cmd = (len(argv) == 4 and argv[:3] == ['/usr/bin/python3', '-IB', str(self.service)]
+                       and argv[3] in ('--prepare', '--apply'))
+        if not service_cmd and argv[0] not in {str(self.bin / 'codex'), str(self.bin / 'agy'), str(self.bridge)}:
             raise PermissionError('unknown program')
         env = {'HOME': str(self.home), 'PATH': f'{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin',
                'LANG': 'en_US.UTF-8', 'GIT_TERMINAL_PROMPT': '0'}
@@ -126,34 +142,7 @@ class Runtime:
         if len(data) > 30000:
             raise ValueError('input exceeds budget')
         if provider == 'codex':
-            cli = str(self.bin / 'codex')
-            if self._run([cli, 'login', 'status'], timeout=15) != 'Logged in using ChatGPT':
-                raise PermissionError('ChatGPT subscription login required')
-            cmd = [cli, 'exec', '--ephemeral', '--ignore-user-config', '--ignore-rules',
-                   '--skip-git-repo-check', '--no-subagents', '--no-read-memories',
-                   '--sandbox', 'read-only', '--disable', 'shell_tool', '--disable', 'unified_exec',
-                   '-c', 'web_search="disabled"', '-c', 'forced_login_method="chatgpt"',
-                   '-c', 'model_reasoning_effort="low"', '--json', '-']
-            events = self._run(cmd, PROMPT + '\n' + data)
-            messages = []
-            complete = False
-            for line in events.splitlines():
-                event = json.loads(line)
-                item = event.get('item', {})
-                if event.get('type') == 'turn.completed':
-                    complete = True
-                if event.get('type') == 'turn.failed':
-                    raise RuntimeError('failed analysis')
-                # CLI may emit transport fallback notices before a successful turn.
-                if item.get('type') == 'error' and item.get('severity') != 'warning':
-                    raise RuntimeError('analysis error')
-                if item and item.get('type') not in ('agent_message', 'reasoning', 'error'):
-                    raise ValueError('unexpected tool use')
-                if event.get('type') == 'item.completed' and item.get('type') == 'agent_message':
-                    messages.append(item['text'])
-            if not complete or not messages:
-                raise ValueError('incomplete analysis')
-            raw = messages[-1]
+            raw = self._codex(PROMPT, data)
         elif provider == 'gemini' and packet == SAMPLE:
             # The Gemini probe always uses the built-in public fixture.
             raw = self._run([str(self.bin / 'agy'), '--sandbox', '--no-server',
@@ -171,3 +160,109 @@ class Runtime:
         if not raw or not re.fullmatch(r'已核实推送，新增 [0-9]+ 场，修正 [0-9]+ 场', raw.splitlines()[-1]):
             raise RuntimeError('unverified publication')
         return 'done'
+
+    def _codex(self, prompt, data):
+        cli = str(self.bin / 'codex')
+        if self._run([cli, 'login', 'status'], timeout=15) != 'Logged in using ChatGPT':
+            raise PermissionError('ChatGPT subscription login required')
+        cmd = [cli, 'exec', '--ephemeral', '--ignore-user-config', '--ignore-rules',
+               '--skip-git-repo-check', '--no-subagents', '--no-read-memories',
+               '--sandbox', 'read-only', '--disable', 'shell_tool', '--disable', 'unified_exec',
+               '-c', 'web_search="disabled"', '-c', 'forced_login_method="chatgpt"',
+               '-c', 'model_reasoning_effort="low"', '--json', '-']
+        events = self._run(cmd, prompt + '\n' + data)
+        messages = []
+        complete = False
+        for line in events.splitlines():
+            event = json.loads(line)
+            item = event.get('item', {})
+            if event.get('type') == 'turn.completed':
+                complete = True
+            if event.get('type') == 'turn.failed':
+                raise RuntimeError('failed analysis')
+            # CLI may emit transport fallback notices before a successful turn.
+            if item.get('type') == 'error' and item.get('severity') != 'warning':
+                raise RuntimeError('analysis error')
+            if item and item.get('type') not in ('agent_message', 'reasoning', 'error'):
+                raise ValueError('unexpected tool use')
+            if event.get('type') == 'item.completed' and item.get('type') == 'agent_message':
+                messages.append(item['text'])
+        if not complete or not messages:
+            raise ValueError('incomplete analysis')
+        return messages[-1]
+
+    def review_answers(self, pending):
+        if not pending:
+            return []
+        # Withhold stable local keys from the model. Restore only after bijective validation.
+        labelled = []
+        keys = {}
+        for i, case in enumerate(pending):
+            alias = f'item-{i}'
+            keys[alias] = case['key']
+            labelled.append(dict(case, key=alias))
+        data = json.dumps(labelled, ensure_ascii=False, allow_nan=False)
+        if len(data) > 30000:
+            raise ValueError('review budget exceeded')
+        self.quota('codex')
+        prompt = self.policy.read_text(encoding='utf-8')
+        raw = self._codex(prompt, data)
+        answers = validate_batch(labelled, json.loads(raw, object_pairs_hook=unique))
+        return validate_batch(pending, [dict(row, key=keys[row['key']]) for row in answers])
+
+    def review_probe(self):
+        self.review_answers([dict(key='test', month='2026-11', merchant='示例服务',
+                                  mustConfirm=True, plan=None, history=[],
+                                  charges=[dict(date='2026-11-02', amount=2500, currency='USD',
+                                                refund=False, reason='测试重复扣费')])])
+
+    def reconcile(self, guard):
+        cmd = ['/usr/bin/python3', '-IB', str(self.service)]
+        guard()
+        batch = json.loads(self._run([*cmd, '--prepare']), object_pairs_hook=unique)
+        pending = review_cases(batch)
+        guard()
+        answers = self.review_answers(pending)
+        payload = json.dumps(answers, ensure_ascii=False, allow_nan=False)
+        if len(payload.encode()) > 65536:
+            raise ValueError('review output too large')
+        guard()
+        try:
+            ack = json.loads(self._run([*cmd, '--apply'], payload), object_pairs_hook=unique)
+        except RuntimeError as exc:
+            raise ReviewRejected('recheck batch') from exc
+        if (not isinstance(ack, dict) or set(ack) != {'new', 'notified'}
+                or type(ack['new']) is not int or ack['new'] != len(answers)
+                or type(ack['notified']) is not bool):
+            raise ValueError('review receipt mismatch')
+        return {'reviewed': len(answers), 'confirm': sum(r['decision'] == 'confirm' for r in answers),
+                'notified': int(ack['notified']), 'partial': int(batch['scan'] == 'partial'),
+                'empty_scan': int(batch['scan'] == 'empty')}
+
+
+def review_cases(batch):
+    if (not isinstance(batch, dict) or set(batch) != {'pending', 'unit', 'scan'}
+            or batch['scan'] not in ('ok', 'partial', 'empty') or batch['unit'] != '金额为原币的百分之一'
+            or not isinstance(batch['pending'], list)):
+        raise ValueError('invalid preparation')
+    seen = set()
+    for case in batch['pending']:
+        if (not isinstance(case, dict) or set(case) != {'key', 'month', 'merchant', 'plan', 'charges',
+                                                       'history', 'mustConfirm'}
+                or not isinstance(case['key'], str) or not re.fullmatch('[0-9a-f]{24}', case['key'])
+                or case['key'] in seen or type(case['mustConfirm']) is not bool
+                or not isinstance(case['merchant'], str) or not isinstance(case['month'], str)):
+            raise ValueError('invalid case')
+        seen.add(case['key'])
+        for group, fields in [('plan', {'amount', 'currency', 'day', 'interval', 'end'}),
+                              ('charges', {'date', 'amount', 'currency', 'refund', 'reason'}),
+                              ('history', {'date', 'amount', 'currency', 'month', 'source'})]:
+            rows = case[group]
+            if group == 'plan':
+                rows = [] if rows is None else [rows]
+            if not isinstance(rows, list) or any(
+                not isinstance(row, dict) or set(row) != fields
+                or any(type(v) not in (str, int, bool, type(None)) for v in row.values()) for row in rows
+            ):
+                raise ValueError('invalid group')
+    return batch['pending']

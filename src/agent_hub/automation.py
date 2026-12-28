@@ -1,4 +1,4 @@
-"""Opt-in, device-bound weekly automation. Run as python -m agent_hub.automation."""
+"""Opt-in, device-bound scheduled automation. Run as python -m agent_hub.automation."""
 import argparse
 import hashlib
 import json
@@ -11,14 +11,14 @@ from pathlib import Path
 
 from .automation_runtime import REPLAYED, SAMPLE, Runtime, unique, validate
 from .automation_view import render_status
-from .calendar_rules import latest_slot
+from .calendar_rules import latest_daily_slot, latest_slot
 
 UTC = timezone.utc
 FINAL = {'done', 'empty', 'failed'}
 KEYS = {'id', 'provider', 'recipe', 'enabled', 'weekday', 'at', 'zone', 'max_attempts', 'billing'}
 
 
-def read_jobs(path):
+def read_jobs(path, *, daily=False):
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 32768:
         raise ValueError('invalid manifest')
     text = path.read_text(encoding='utf-8')
@@ -28,18 +28,27 @@ def read_jobs(path):
     jobs = json.loads(blocks[0], object_pairs_hook=unique)
     if not isinstance(jobs, list) or not 1 <= len(jobs) <= 32:
         raise ValueError('invalid job list')
+    if daily and (len(jobs) != 1 or path.stat().st_mode & 0o077 or path.stat().st_uid != os.getuid()):
+        raise PermissionError('one private local daily job required')
     seen = set()
     for job in jobs:
         if (not isinstance(job, dict) or set(job) != KEYS or not isinstance(job['id'], str)
                 or not re.fullmatch('[a-z][a-z0-9-]{0,47}', job['id']) or job['id'] in seen
                 or type(job['enabled']) is not bool or type(job['max_attempts']) is not int
                 or not 1 <= job['max_attempts'] <= 3 or job['billing'] != 'subscription-only'
-                or job['zone'] != 'Asia/Shanghai' or type(job['weekday']) is not int
-                or not 1 <= job['weekday'] <= 7 or not isinstance(job['at'], str)
+                or job['zone'] != 'Asia/Shanghai'
+                or not isinstance(job['at'], str)
                 or not re.fullmatch('(?:[01][0-9]|2[0-3]):[0-5][0-9]', job['at'])
                 or job['provider'] not in ('codex', 'gemini')
-                or job['recipe'] not in ('training', 'demo')):
+                or job['recipe'] not in ('training', 'demo', 'reconcile')):
             raise ValueError('invalid job')
+        if daily:
+            if (job['recipe'] != 'reconcile' or job['id'] != 'daily-review' or job['provider'] != 'codex'
+                    or job['weekday'] is not None or job['max_attempts'] > 2):
+                raise PermissionError('daily review policy')
+        elif (job['recipe'] == 'reconcile' or type(job['weekday']) is not int
+              or not 1 <= job['weekday'] <= 7):
+            raise ValueError('weekly policy')
         if job['recipe'] == 'training' and (job['provider'] != 'codex' or job['id'] != 'weekly-training'):
             raise PermissionError('training requires approved Codex recipe')
         seen.add(job['id'])
@@ -59,6 +68,8 @@ def read(path):
 
 
 def slot(job, now):
+    if job['recipe'] == 'reconcile':
+        return latest_daily_slot(now, job['at'], job['zone'])
     return latest_slot(now, job['weekday'], job['at'], job['zone'])
 
 
@@ -67,7 +78,8 @@ class ApprovalChanged(PermissionError):
 
 
 class Center:
-    def __init__(self, root, manifest, runtime):
+    def __init__(self, root, manifest, runtime, *, daily=False):
+        self.daily = daily
         self.root, self.manifest, self.runtime = root, manifest, runtime
         self.pin = root / 'consent.json'
 
@@ -77,7 +89,7 @@ class Center:
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
     def approve(self, expected, now):
-        jobs = read_jobs(self.manifest)
+        jobs = read_jobs(self.manifest, daily=self.daily)
         if expected != self.fingerprint(jobs):
             raise PermissionError('review current fingerprint first')
         previous = read(self.pin) if self.pin.exists() else {'jobs': [], 'since': {}}
@@ -89,7 +101,7 @@ class Center:
     def authorized(self, jobs):
         try:
             consent = read(self.pin)
-            if self.fingerprint(jobs) == consent['digest'] and jobs == read_jobs(self.manifest):
+            if self.fingerprint(jobs) == consent['digest'] and jobs == read_jobs(self.manifest, daily=self.daily):
                 return consent['since']
         except (OSError, ValueError, KeyError) as exc:
             raise ApprovalChanged('approval unavailable') from exc
@@ -115,22 +127,28 @@ class Center:
         self.record(path, state)
         try:
             self.authorized(jobs)
-            training = job['recipe'] == 'training'
-            packet = self.runtime.fetch() if training else dict(SAMPLE)
-            if packet is REPLAYED:
-                result = 'done'
-            elif packet is None:
-                result = 'empty'
+            if self.daily:
+                counts = self.runtime.reconcile(lambda: self.authorized(jobs))
+                state.update(status='done', retry_at=0, counts=counts)
+                state.pop('error', None)
+                # Do not transform a receipt logging failure into a repeated application.
             else:
-                snapshot = packet.pop('snapshot', None)
-                self.authorized(jobs)
-                answer = validate(self.runtime.analyze(job['provider'], packet))
-                self.authorized(jobs)
-                result = self.runtime.publish(snapshot, answer) if training else 'done'
-                if result not in ('done', 'empty'):
-                    raise ValueError('unverified result')
-            state.update(status=result, retry_at=0)
-            state.pop('error', None)
+                training = job['recipe'] == 'training'
+                packet = self.runtime.fetch() if training else dict(SAMPLE)
+                if packet is REPLAYED:
+                    result = 'done'
+                elif packet is None:
+                    result = 'empty'
+                else:
+                    snapshot = packet.pop('snapshot', None)
+                    self.authorized(jobs)
+                    answer = validate(self.runtime.analyze(job['provider'], packet))
+                    self.authorized(jobs)
+                    result = self.runtime.publish(snapshot, answer) if training else 'done'
+                    if result not in ('done', 'empty'):
+                        raise ValueError('unverified result')
+                state.update(status=result, retry_at=0)
+                state.pop('error', None)
         except ApprovalChanged:
             self.record(path, previous)
             raise
@@ -142,7 +160,7 @@ class Center:
 
     def rows(self, now, tick=False):
         started = time.monotonic()
-        jobs = read_jobs(self.manifest)
+        jobs = read_jobs(self.manifest, daily=self.daily)
         # Tick is cheap between due slots. Verify all executable bytes immediately
         # before dispatch and again before publication, not every minute.
         since = read(self.pin)['since'] if tick else self.authorized(jobs)
@@ -161,7 +179,13 @@ class Center:
                     state = dict(slot=current.timestamp(), status='idle', attempts=0, retry_at=0)
                 if state['slot'] == current.timestamp():
                     self.execute(jobs, job, state, path, now, started)
-            following = current + timedelta(days=7)
+                    # The daily caller may wake only once. On stale evidence or invalid
+                    # answers rerun preparation once, never reuse an old decision.
+                    if (self.daily and state['status'] == 'retry'
+                            and state.get('error') in ('ValueError', 'JSONDecodeError', 'ReviewRejected')):
+                        state['retry_at'] = 0
+                        self.execute(jobs, job, state, path, now, started)
+            following = current + timedelta(days=1 if self.daily else 7)
             row = dict(job, **state)
             if row.get('last_run'):
                 row['last_run'] = datetime.fromisoformat(row['last_run']).astimezone(current.tzinfo).isoformat()
@@ -180,24 +204,34 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=('inspect', 'approve', 'status', 'tick', 'check', 'probe'))
     parser.add_argument('--digest')
+    parser.add_argument('--daily', action='store_true')
     args = parser.parse_args()
     os.umask(0o077)
     home = Path.home()
     root = home / '.agent-hub/automation'
+    if args.daily:
+        root = root / 'daily'
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if root.is_symlink() or root.stat().st_mode & 0o077 or root.stat().st_uid != os.getuid():
         raise PermissionError('private state required')
     manifest = home / 'kb/生活与健康/健身训练/自动化中心.md'
+    if args.daily:
+        manifest = root / 'jobs.md'
     rt = Runtime(home)
-    center = Center(root, manifest, rt)
+    center = Center(root, manifest, rt, daily=args.daily)
     with (root / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         now = datetime.now(UTC)
-        jobs = read_jobs(manifest)
+        jobs = read_jobs(manifest, daily=args.daily)
         if args.action == 'inspect':
             print(json.dumps(jobs), center.fingerprint(jobs))
         elif args.action == 'approve':
             center.approve(args.digest, now)
+        elif args.daily and args.action in ('check', 'probe'):
+            center.authorized(jobs)
+            if args.action == 'probe':
+                rt.review_probe()
+            print('Daily synthetic probe OK' if args.action == 'probe' else 'Daily authorization OK')
         elif args.action == 'probe':
             if not any(j['provider'] == 'codex' and j['enabled'] for j in jobs):
                 raise PermissionError('no active Codex recipe')
@@ -211,6 +245,9 @@ def main():
         else:
             rows = center.rows(now, tick=args.action == 'tick')
             print(render_status(rows))
+            for row in rows:
+                if 'counts' in row:
+                    print(json.dumps(row['counts'], sort_keys=True))
             if any(row['status'] in ('retry', 'failed') and row['enabled'] for row in rows):
                 return 1
     return 0

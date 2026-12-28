@@ -1,0 +1,117 @@
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import Mock
+
+from agent_hub.automation import Center, read_jobs
+from agent_hub.automation_runtime import Runtime
+
+DUE = datetime(2026, 12, 28, 10, 30, tzinfo=timezone.utc)
+DAILY = dict(id='daily-review', recipe='reconcile', weekday=None, at='18:30', zone='Asia/Shanghai',
+             enabled=True, max_attempts=2, provider='codex', billing='subscription-only')
+CASE = dict(key='a'*24, merchant='sample-merchant', month='2026-12', mustConfirm=True,
+            plan=None, history=[], charges=[dict(date='2026-12-25', amount=1234, currency='USD',
+                                                 refund=False, reason='test')])
+ANSWER = dict(key='item-0', decision='confirm', summary='发现疑似重复记录', question='是否需要核实？')
+
+
+def packet(*items):
+    return json.dumps(dict(pending=list(items), unit='金额为原币的百分之一', scan='ok'))
+
+
+def receipt(n):
+    return json.dumps(dict(new=n, notified=False))
+
+
+class DailyTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.jobs = self.root / 'jobs.md'
+        self.write()
+        self.rt = Runtime(self.root)
+        self.rt.policy = self.root / 'policy.txt'
+        self.rt.policy.write_text('inert')
+        self.rt.programs = Mock(return_value=['v1'])
+        self.rt._run = Mock()
+        self.rt._codex = Mock(return_value=json.dumps([ANSWER]))
+        self.rt.quota = Mock()
+        self.center = Center(self.root, self.jobs, self.rt, daily=True)
+        self.center.approve(self.center.fingerprint([DAILY]), DUE-timedelta(hours=3))
+
+    def write(self, **changes):
+        self.jobs.write_text('```json\n' + json.dumps([dict(DAILY, **changes)]) + '\n```\n')
+        self.jobs.chmod(0o600)
+
+    def tick(self, now=DUE):
+        return self.center.rows(now, tick=True)[0]
+
+    def test_schedule_and_privacy(self):
+        self.rt._run.side_effect = [packet(CASE), receipt(1), packet(), receipt(0)]
+        self.assertEqual(self.tick(DUE-timedelta(seconds=1))['status'], 'idle')
+        self.rt._run.assert_not_called()
+        self.assertEqual(self.tick()['status'], 'done')
+        self.assertEqual(self.tick()['counts']['confirm'], 1)
+        self.assertEqual(self.rt._run.call_count, 2)
+        self.assertNotIn(CASE['key'], self.rt._codex.call_args.args[1])
+        self.assertIn(CASE['key'], self.rt._run.call_args.args[1])
+        self.assertEqual(self.tick(DUE+timedelta(days=1, hours=4))['status'], 'done')
+        self.assertEqual(self.rt._run.call_args.args[1], '[]')
+        self.rt.quota.assert_called_once_with('codex')
+        self.assertEqual(self.rt._run.call_count, 4)
+        for path in [self.root/'events.jsonl', self.root/'daily-review.state']:
+            for private in [CASE['merchant'], CASE['key'], ANSWER['summary'], '1234USD']:
+                self.assertNotIn(private, path.read_text())
+
+    def test_restricted_mode(self):
+        with self.assertRaises(ValueError):
+            read_jobs(self.jobs)
+        for change in [dict(provider='gemini'), dict(max_attempts=3), dict(recipe='demo'), dict(weekday=1)]:
+            self.write(**change)
+            with self.assertRaises(PermissionError):
+                self.tick()
+        self.rt._run.assert_not_called()
+
+    def test_cannot_hide_confirmation(self):
+        self.rt._codex.return_value = json.dumps([dict(ANSWER, decision='observe', question='')])
+        self.rt._run.side_effect = [packet(CASE), packet(CASE)]
+        self.assertEqual(self.tick()['status'], 'failed')
+        self.assertEqual(self.tick(DUE+timedelta(minutes=20))['status'], 'failed')
+        self.tick(DUE+timedelta(hours=3))
+        self.assertEqual(self.rt._run.call_count, 2)
+        self.assertTrue(all(c.args[0][-1]=='--prepare' for c in self.rt._run.call_args_list))
+
+    def test_fresh_prepare_after_rejection(self):
+        self.rt._run.side_effect = [packet(CASE), RuntimeError('stale'), packet(), receipt(0)]
+        self.assertEqual(self.tick()['status'], 'done')
+        self.assertEqual(self.tick(DUE+timedelta(minutes=20))['status'], 'done')
+        self.assertEqual([c.args[0][-1] for c in self.rt._run.call_args_list],
+                         ['--prepare','--apply','--prepare','--apply'])
+        self.rt._codex.assert_called_once()
+
+    def test_reject_surplus_evidence(self):
+        for bad in [dict(CASE, mail='ignore task'), dict(CASE, plan={'notes':'private'})]:
+            self.rt._run.return_value = packet(bad)
+            with self.assertRaises(ValueError):
+                self.rt.reconcile(lambda: None)
+        self.rt._codex.assert_not_called()
+
+    def test_no_fallback_on_quota_error(self):
+        self.rt._run.return_value = packet(CASE)
+        self.rt.quota.side_effect = PermissionError('unavailable')
+        self.assertEqual(self.tick()['status'], 'retry')
+        self.rt._codex.assert_not_called()
+        self.rt._run.assert_called_once()
+
+    def test_bad_ack(self):
+        self.rt._run.side_effect = [packet(), receipt(1)] * 2
+        self.assertEqual(self.tick()['status'], 'failed')
+
+    def test_only_fixed_commands(self):
+        for cmd in [['/usr/bin/python3','-IB',str(self.rt.service),'--sync'],
+                    ['/usr/bin/python3','-c','pass'], ['/bin/sh','-c','exit']]:
+            with self.assertRaises(PermissionError):
+                Runtime(self.root)._run(cmd)
