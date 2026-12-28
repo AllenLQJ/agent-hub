@@ -5,10 +5,11 @@ import json
 import os
 import re
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .automation_runtime import SAMPLE, Runtime, unique, validate
+from .automation_runtime import REPLAYED, SAMPLE, Runtime, unique, validate
 from .automation_view import render_status
 from .calendar_rules import latest_slot
 
@@ -46,7 +47,7 @@ def read_jobs(path):
 
 
 def atomic(path, obj):
-    with tempfile.NamedTemporaryFile('w', dir=path.parent, delete=False) as f:
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as f:
         json.dump(obj, f, ensure_ascii=False, allow_nan=False)
         f.flush()
         os.fsync(f.fileno())
@@ -54,11 +55,15 @@ def atomic(path, obj):
 
 
 def read(path):
-    return json.loads(path.read_text(), object_pairs_hook=unique)
+    return json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique)
 
 
 def slot(job, now):
     return latest_slot(now, job['weekday'], job['at'], job['zone'])
+
+
+class ApprovalChanged(PermissionError):
+    pass
 
 
 class Center:
@@ -75,20 +80,27 @@ class Center:
         jobs = read_jobs(self.manifest)
         if expected != self.fingerprint(jobs):
             raise PermissionError('review current fingerprint first')
-        atomic(self.pin, {'digest': expected, 'since': now.timestamp(), 'jobs': jobs})
+        previous = read(self.pin) if self.pin.exists() else {'jobs': [], 'since': {}}
+        # Reauthorizing upgraded binaries preserves the activation of unchanged jobs.
+        since = {j['id']: previous['since'][j['id']] if j in previous['jobs'] else now.timestamp()
+                 for j in jobs}
+        atomic(self.pin, {'digest': expected, 'since': since, 'jobs': jobs})
 
     def authorized(self, jobs):
-        consent = read(self.pin)
-        if self.fingerprint(jobs) != consent['digest'] or jobs != read_jobs(self.manifest):
-            raise PermissionError('configuration or runtime changed')
-        return consent['since']
+        try:
+            consent = read(self.pin)
+            if self.fingerprint(jobs) == consent['digest'] and jobs == read_jobs(self.manifest):
+                return consent['since']
+        except (OSError, ValueError, KeyError) as exc:
+            raise ApprovalChanged('approval unavailable') from exc
+        raise ApprovalChanged('configuration or runtime changed')
 
     def record(self, path, state):
         atomic(path, state)
-        with (self.root / 'events.jsonl').open('a') as out:
+        with (self.root / 'events.jsonl').open('a', encoding='utf-8') as out:
             out.write(json.dumps(dict(state, job=path.stem)) + '\n')
 
-    def execute(self, jobs, job, state, path, now):
+    def execute(self, jobs, job, state, path, now, started):
         attempts = state['attempts']
         if state['status'] in FINAL or state['retry_at'] > now.timestamp():
             return
@@ -96,6 +108,8 @@ class Center:
             state['status'] = 'failed'
             self.record(path, state)
             return
+        self.authorized(jobs)
+        previous = dict(state)
         state.update(status='running', last_run=now.isoformat(), attempts=attempts + 1,
                      retry_at=now.timestamp() + 1800)
         self.record(path, state)
@@ -103,7 +117,9 @@ class Center:
             self.authorized(jobs)
             training = job['recipe'] == 'training'
             packet = self.runtime.fetch() if training else dict(SAMPLE)
-            if packet is None:
+            if packet is REPLAYED:
+                result = 'done'
+            elif packet is None:
                 result = 'empty'
             else:
                 snapshot = packet.pop('snapshot', None)
@@ -115,12 +131,17 @@ class Center:
                     raise ValueError('unverified result')
             state.update(status=result, retry_at=0)
             state.pop('error', None)
+        except ApprovalChanged:
+            self.record(path, previous)
+            raise
         except Exception as exc:
+            failed_at = now.timestamp() + (time.monotonic() - started)
             state.update(status='failed' if attempts + 1 >= job['max_attempts'] else 'retry',
-                         retry_at=now.timestamp() + 900 * (attempts + 1), error=type(exc).__name__)
+                         retry_at=failed_at + 900 * (attempts + 1), error=type(exc).__name__)
         self.record(path, state)
 
     def rows(self, now, tick=False):
+        started = time.monotonic()
         jobs = read_jobs(self.manifest)
         # Tick is cheap between due slots. Verify all executable bytes immediately
         # before dispatch and again before publication, not every minute.
@@ -132,11 +153,14 @@ class Center:
             path = self.root / (job['id'] + '.state')
             current = slot(job, now)
             state = read(path) if path.exists() else {}
-            if tick and job['enabled'] and current.timestamp() >= since:
+            activation = since[job['id']]
+            if state.get('slot', 0) < activation:
+                state = {}
+            if tick and job['enabled'] and current.timestamp() >= activation:
                 if state.get('slot', 0) < current.timestamp():
                     state = dict(slot=current.timestamp(), status='idle', attempts=0, retry_at=0)
                 if state['slot'] == current.timestamp():
-                    self.execute(jobs, job, state, path, now)
+                    self.execute(jobs, job, state, path, now, started)
             following = current + timedelta(days=7)
             row = dict(job, **state)
             if row.get('last_run'):
@@ -175,9 +199,13 @@ def main():
         elif args.action == 'approve':
             center.approve(args.digest, now)
         elif args.action == 'probe':
+            if not any(j['provider'] == 'codex' and j['enabled'] for j in jobs):
+                raise PermissionError('no active Codex recipe')
             center.authorized(jobs)
             print(json.dumps(rt.analyze('codex', SAMPLE), ensure_ascii=False))
         elif args.action == 'check':
+            if not any(j['recipe'] == 'training' and j['enabled'] for j in jobs):
+                raise PermissionError('no active training recipe')
             center.authorized(jobs)
             print('Bridge preview OK' if rt.fetch(check=True) else 'Bridge empty OK')
         else:

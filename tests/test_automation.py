@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from agent_hub.automation import Center, read_jobs, read
 from agent_hub.automation_runtime import Runtime, SAMPLE, validate
@@ -68,7 +68,9 @@ class CenterTest(unittest.TestCase):
             self.rt.programs.return_value = ['replaced']
             return ANSWER
         self.rt.analyze.side_effect = changed
-        self.assertEqual(self.tick(), 'retry')
+        with self.assertRaises(PermissionError):
+            self.tick()
+        self.assertEqual(read(self.root / 'weekly-training.state')['attempts'], 0)
         self.rt.publish.assert_not_called()
 
     def test_empty(self):
@@ -88,7 +90,7 @@ class CenterTest(unittest.TestCase):
 
     def test_retry_limits(self):
         self.rt.analyze.side_effect = RuntimeError('private text')
-        for minutes, expected in [(0, 'retry'), (2, 'retry'), (15, 'retry'), (46, 'failed'), (80, 'failed')]:
+        for minutes, expected in [(0, 'retry'), (2, 'retry'), (16, 'retry'), (47, 'failed'), (80, 'failed')]:
             self.assertEqual(self.tick(SUNDAY + timedelta(minutes=minutes)), expected)
         self.assertEqual(self.rt.analyze.call_count, 3)
         self.assertNotIn('private text', (self.root / 'events.jsonl').read_text())
@@ -148,3 +150,35 @@ class CenterTest(unittest.TestCase):
             r.publish('a'*64, ANSWER)
         r._run.return_value = '已核实推送，新增 2 场，修正 0 场'
         self.assertEqual(r.publish('a'*64, ANSWER), 'done')
+
+    def test_failure_backoff_after_slow_attempt(self):
+        self.rt.publish.side_effect = RuntimeError('timeout')
+        with patch('agent_hub.automation.time.monotonic', side_effect=[100, 1100]):
+            self.assertEqual(self.tick(), 'retry')
+        self.tick(SUNDAY + timedelta(seconds=1899))
+        self.assertEqual(self.rt.publish.call_count, 1)
+        self.tick(SUNDAY + timedelta(seconds=1901))
+        self.assertEqual(self.rt.publish.call_count, 2)
+
+    def test_upgrade_during_retry(self):
+        self.rt.publish.side_effect = [RuntimeError(), 'done']
+        self.assertEqual(self.tick(), 'retry')
+        self.rt.programs.return_value = ['upgraded']
+        later = SUNDAY + timedelta(hours=1)
+        with self.assertRaises(PermissionError):
+            self.tick(later)
+        self.assertEqual(read(self.root / 'weekly-training.state')['attempts'], 1)
+        self.center.approve(self.center.fingerprint(read_jobs(self.path)), later)
+        self.assertEqual(self.tick(later), 'done')
+        self.assertEqual(self.rt.publish.call_count, 2)
+
+    def test_replayed_receipt(self):
+        self.rt.fetch.side_effect = None
+        runtime = Runtime(self.root)
+        runtime._run = Mock(side_effect=['已核实推送，新增 2 场，修正 0 场', '已同步记录无变化'])
+        self.rt.fetch.return_value = runtime.fetch()
+        self.assertEqual(self.tick(), 'done')
+        self.rt.analyze.assert_not_called()
+        runtime._run = Mock(return_value='')
+        with self.assertRaises(RuntimeError):
+            runtime.publish('a'*64, ANSWER)
