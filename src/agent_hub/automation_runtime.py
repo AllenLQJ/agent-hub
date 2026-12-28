@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 from .client import Client
+from . import local_reader
 from .processes import terminate_tree
 from .review_batch import validate_batch
 
@@ -67,6 +68,7 @@ class Runtime:
         paths = [Path(__file__), Path(__file__).with_name('automation.py'),
                  Path(__file__).with_name('calendar_rules.py')]
         if job['recipe'] == 'reconcile':
+            paths += local_reader.reader_files(self.home)
             paths += [Path(__file__).with_name('review_batch.py'), self.policy, self.service]
             paths += [self.service.with_name(name + '.py') for name in
                       ('fee_review', 'fee_match', 'fee_signals', 'fee_mail', 'personal_fees')]
@@ -92,6 +94,8 @@ class Runtime:
     def _run(self, argv, data='', timeout=300):
         service_cmd = (len(argv) == 4 and argv[:3] == ['/usr/bin/python3', '-IB', str(self.service)]
                        and argv[3] in ('--prepare', '--apply'))
+        if service_cmd and argv[3] == '--prepare':
+            return local_reader.prepare(self.policy.parent, timeout)
         if not service_cmd and argv[0] not in {str(self.bin / 'codex'), str(self.bin / 'agy'), str(self.bridge)}:
             raise PermissionError('unknown program')
         env = {'HOME': str(self.home), 'PATH': f'{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin',
