@@ -64,19 +64,52 @@ def status(client):
     return {'hub': compare(daemon=health.get('build') or {}), 'agents': agents}
 
 
+def _score_bench_stdin():
+    from .bench.replay import MAX_INPUT_BYTES, score_bench_bytes
+    try:
+        if sys.stdin is None:
+            raise ValueError
+        buf = getattr(sys.stdin, 'buffer', None)
+        if buf is not None:
+            raw = buf.read(MAX_INPUT_BYTES + 1)
+        else:
+            raw = sys.stdin.read(MAX_INPUT_BYTES + 1).encode('utf-8')
+        return score_bench_bytes(raw)
+    except (ValueError, RecursionError, OSError, OverflowError):
+        print('bench 输入无法处理', file=sys.stderr)
+        raise SystemExit(2) from None
+
+
+class _StrictBenchParser(argparse.ArgumentParser):
+    """Require exact --bench-stdin without disabling abbreviation for existing flags."""
+
+    def _get_option_tuples(self, option_string):
+        tuples = super()._get_option_tuples(option_string)
+        if option_string.split('=', 1)[0] != '--bench-stdin':
+            return [t for t in tuples if '--bench-stdin' not in t[0].option_strings]
+        return tuples
+
+
 def local_inspection(command, argv):
     """Local read-only helpers never start or contact a daemon."""
     from .config import data_dir
-    parser = argparse.ArgumentParser(prog='agent-hub ' + command)
+    parser = _StrictBenchParser(prog='agent-hub ' + command)
     parser.add_argument('--data-dir', type=Path, default=data_dir())
     parser.add_argument('--arguments', default='{}', help='JSON 参数，- 从 stdin 读取')
+    if command == 'efficiency':
+        parser.add_argument('--bench-stdin', action='store_true',
+                            help='从 stdin 读取离线基准原始答卷 JSON，在本机重评分后附为 synthetic_bench（错题/漏卷仍退出 0，非法输入退出 2）')
     args = parser.parse_args(argv)
+    bench_stdin = getattr(args, 'bench_stdin', False)
+    if bench_stdin and args.arguments == '-':
+        parser.error('--bench-stdin 不能与 --arguments - 同时使用')
     try:
         arguments = json.loads(sys.stdin.read() if args.arguments == '-' else args.arguments)
         if not isinstance(arguments, dict):
             raise ValueError()
     except ValueError:
         parser.error('--arguments 需要 JSON 对象')
+    bench_summary = _score_bench_stdin() if bench_stdin else None
     import sqlite3
     from contextlib import closing
     from . import efficiency, preflight
@@ -94,6 +127,8 @@ def local_inspection(command, argv):
         parser.error(str(error))
     except (sqlite3.Error, ValueError, TypeError, OSError):
         parser.error('任务库或输入不可读，未完成核对')
+    if bench_summary is not None:
+        result['synthetic_bench'] = bench_summary
     print(json.dumps(result, ensure_ascii=False))
 
 
@@ -103,12 +138,17 @@ def main():
     if sys.argv[1:2] == ['deliver']:
         from .deliver import main as deliver
         raise SystemExit(deliver(sys.argv[2:]))
-    parser = argparse.ArgumentParser(description='Local Agent Hub')
+    if sys.argv[1:2] == ['bench']:
+        from .bench import main as bench_main
+        raise SystemExit(bench_main(sys.argv[2:]))
+    parser = _StrictBenchParser(description='Local Agent Hub')
     parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'restart', 'rpc', 'show', 'handoff', 'report', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine', 'wait', 'wait-quota', 'deliver'],
                         help='deliver：批次条目的沙箱验收、送审与合入，用法见 agent-hub deliver -h')
     parser.add_argument('tool', nargs='*', metavar='TARGET',
                         help='rpc 工具名；handoff/report 的工作项 ID；show/clear-quarantine 的目标；wait 的一个或多个 task_id，wait-quota 的一个或多个执行器或额度池（空格或逗号分隔）')
     parser.add_argument('--json', action='store_true', help='handoff / report：输出本机工作项的结构化 JSON')
+    parser.add_argument('--bench-stdin', action='store_true',
+                        help='report：从 stdin 读取离线基准原始答卷 JSON，在本机重评分后附为 synthetic_bench（--json）或 [合成演练非实绩]（人读）；错题/漏卷仍退出 0，非法输入退出 2')
     parser.add_argument('--arguments', default='{}', help='rpc 参数 JSON 对象；用 - 从 stdin 读取')
     parser.add_argument('--data-dir')
     parser.add_argument('--older-than', type=int, metavar='DAYS', help='prune：只处理最后活动早于 DAYS 天的已结束任务组')
@@ -128,7 +168,7 @@ def main():
     parser.add_argument('--remote-data-dir', help='目标机 Hub 私有数据目录绝对路径')
     parser.add_argument('--remote-platform', choices=['posix', 'darwin', 'linux', 'windows'])
     parser.add_argument('--remote-shell', choices=['posix', 'cmd', 'powershell'])
-    parser.epilog = '本机只读检查：preflight 查重，efficiency 比较耗时。分别用 -h 查看。'
+    parser.epilog = '本机只读检查：preflight 查重，efficiency 比较耗时，bench 离线合成题库。分别用 -h 查看。'
     args = parser.parse_args()
     if args.command in {'rpc', 'show', 'handoff', 'report', 'clear-quarantine'} and len(args.tool) > 1:
         parser.error(f'{args.command} 只接受一个目标参数')
@@ -144,6 +184,10 @@ def main():
         parser.error(f'{args.command} 需要 work_item_id')
     if args.json and args.command not in {'handoff', 'report'}:
         parser.error('--json 只用于 handoff / report')
+    if args.bench_stdin and args.command != 'report':
+        parser.error('--bench-stdin 只用于 report / efficiency')
+    if args.bench_stdin and args.arguments == '-':
+        parser.error('--bench-stdin 不能与 --arguments - 同时使用')
     if args.command == 'prune' and args.older_than is None:
         parser.error('prune 需要 --older-than 天数')
     if args.command != 'dashboard' and (args.controller is not None or args.history or args.print_url or args.orca):
@@ -251,6 +295,7 @@ def main():
         else:
             run()
     else:
+        bench_summary = _score_bench_stdin() if (args.command == 'report' and args.bench_stdin) else None
         from .client import Client
         from .models import HubError, redact
         try:
@@ -296,7 +341,14 @@ def main():
             if args.command == 'report':
                 from .batch_report import render_report
                 report = client.call('get_batch_report', {'work_item_id': target})
-                print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else render_report(report))
+                if bench_summary is not None:
+                    if args.json:
+                        print(json.dumps(dict(report, synthetic_bench=bench_summary), ensure_ascii=False, indent=2))
+                    else:
+                        from .bench.replay import render_bench_summary
+                        print(render_report(report) + '\n\n' + render_bench_summary(bench_summary))
+                else:
+                    print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else render_report(report))
                 return
             result = (open_dashboard(client, label or None, args.history, args.print_url) if args.command == 'dashboard' else
                       client.stop(drain=args.drain, timeout_seconds=args.timeout) if args.command == 'stop' else

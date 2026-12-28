@@ -37,6 +37,7 @@ agent_hub = [
     "dashboard_static/*.html",
     "dashboard_static/*.css",
     "dashboard_static/*.mjs",
+    "bench/fixtures/*.json",
 ]
 
 [tool.ruff]

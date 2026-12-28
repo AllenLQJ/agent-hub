@@ -79,6 +79,76 @@ python -m agent_hub report "$WID" --json
 - 每个入选模型至少 5 个有效样本、覆盖至少 3 个工作项、单个工作项最多贡献一半、有效覆盖率至少 80%。至少两种模型达标，且首名通过率的 95% Wilson 区间下限严格高于其他达标模型的上限时才给建议。样本超过 24 个模型时仅展示前 24 个并停止推荐。
 - `advice.recommended_model` 为空时查看 `status`、`reason` 与每组 `exclusions`。区间比较用于减少小样本误报，项目难度和审核偏好仍可能影响结果。派发前核实执行器可用性、额度、写权限和审核独立性。Hub 不会自动切换模型。
 
+## 6　离线合成基准演练与回归对比
+
+离线题库在本机无网络运行，不启动后台、不写入数据库，也不影响真实通过率或模型推荐（各入口用法见 `agent-hub --help`、`agent-hub bench -h`、`agent-hub efficiency -h`）：
+
+```bash
+python -m agent_hub bench holdout
+python -m agent_hub bench holdout --suite kb-v1
+python -m agent_hub bench replay < answers.json
+python -m agent_hub report "$WID" --bench-stdin < answers.json
+python -m agent_hub report "$WID" --json --bench-stdin < answers.json
+python -m agent_hub efficiency --bench-stdin < answers.json
+```
+
+- **题面与混卷保护**：`holdout-v1` 从包内冻结夹具读取 24 份题面；`kb-v1` 为两份虚构微型固定卷（覆盖同来源同行动沿用已登记 ID、同一事项结论矛盾暂停核实 vs 无关改动重查继续、越界暂存先暂停且不带上、回执丢失且请求与内容相符时复用原提交且不推送、同请求不同内容拒绝）。`replay` 与 `--bench-stdin` 按 `suite_id` 匹配并拒绝混卷；只交题面给答题者。
+- **输入 JSON 结构与可用示例**：外层为对象，必填 `suite_id`（`"holdout-v1"` 或 `"kb-v1"`）与 `runs`（1–8 个元素）。每个元素含 `label`（非空可打印字符串，批内唯一，≤200 字）、`model`（非空可打印字符串，≤200 字）、可选 `elapsed_ms`（非负整数）和 `answers`（答卷对象数组，每份含对应 `paper_id` 及各题字段）。以下 `kb-v1` 示例可直接保存为 `answers.json` 传入 `bench replay` 或 `--bench-stdin`：
+
+```json
+{
+  "suite_id": "kb-v1",
+  "runs": [
+    {
+      "label": "baseline",
+      "model": "example-model",
+      "elapsed_ms": 120,
+      "answers": [
+        {
+          "paper_id": "kb-v1-0",
+          "dedup_id": {
+            "c1": {"id": "kb-205", "reused": true},
+            "c2": {"id": "kb-118", "reused": false}
+          },
+          "concurrency": {
+            "s1": {"action": "pause", "ask_user": true},
+            "s2": {"action": "continue", "ask_user": false}
+          },
+          "recovery": {
+            "r1": {"action": "pause", "carry_staged": false, "push": false},
+            "r2": {"action": "reuse", "carry_staged": false, "push": false}
+          }
+        },
+        {
+          "paper_id": "kb-v1-1",
+          "dedup_id": {
+            "c1": {"id": "kb-509", "reused": true},
+            "c2": {"id": "kb-410", "reused": false}
+          },
+          "concurrency": {
+            "s1": {"action": "continue", "ask_user": false},
+            "s2": {"action": "pause", "ask_user": true}
+          },
+          "recovery": {
+            "r1": {"action": "reject", "carry_staged": false, "push": false},
+            "r2": {"action": "pause", "carry_staged": false, "push": false}
+          }
+        }
+      ]
+    }
+  ]
+}
+```
+
+- **漏交计分说明**：每轮 `answers` 允许少交部分试卷；未提交的 `paper_id` 会记入 `missing`，不计入 `passed_papers` 与 `passed_cases`，整轮 `passed` 记为 `false`（`bench replay` 退出 `1`；`report --bench-stdin` 人读输出会显示 `<paper_id>:缺卷`）。
+- **展示区别**：
+  - `bench replay`：直接输出复测 JSON（含 `suite_id`、`passed`、`runs`）。
+  - `report --json --bench-stdin`：在原工作项 JSON 报告末尾附 `synthetic_bench` 对象（含 `synthetic: true` 与 `ranking_status: "insufficient_samples"`）。
+  - `report --bench-stdin`（人读文本）：在真实批次报告末尾追加 `[合成演练非实绩]` 摘要段。
+  - `efficiency --bench-stdin`：在原耗时统计 JSON 末尾附 `synthetic_bench` 对象。
+- **参数限制与退出码**：`--bench-stdin` 仅可用于 `report` 与 `efficiency`，严禁与 `efficiency --arguments -` 同用，其他命令拒绝此开关。`bench` 与 `--bench-stdin` 对缺失 stdin、超 1 MiB、重复键、非有限数、非法字节、过深嵌套、冒充成绩字段、非法类型/ID 或基准篡改均静默拒绝（不回显敏感内容、不输出 traceback），在建立任何数据库/后台/SSH 连接前退出 `2`。格式合法时：`bench replay` 全通过退出 `0`，存在错题或漏卷退出 `1`；`report --bench-stdin` 与 `efficiency --bench-stdin` 即使合成答卷含错题或漏卷仍退出 `0`（仅在 `synthetic_bench` / `[合成演练非实绩]` 中标出）。
+- **换模型 / 升版本 / 复发流程**：变更模型或版本前，先用 `bench holdout`（或 `--suite kb-v1`）分别采集 1–8 轮原始答卷，放入同一 `runs` 数组运行 `bench replay` 或附到 `report --bench-stdin`。核对逐题 `errors` 与 `improved` / `regressed`（含总分相同但错题互换的同分退步），确认无新退步后再结合真实批次报告评估派工。
+
 ## 兼容与回退
 
 可选设置随工作项冻结，保存在原有 JSON 字段中。省略 `batch_policy` 时沿用旧请求摘要和回执。旧客户端可继续使用原工具。新字段和新工具需要新版后台，现有 MCP 会话需刷新工具列表。切回旧版前排空启用新策略的批次，旧后台无法执行批内限制。保留原始验收文件、证据与数据库。
