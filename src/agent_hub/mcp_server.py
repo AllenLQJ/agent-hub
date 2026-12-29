@@ -102,12 +102,14 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
                 relation: str | None = None, related_task_id: str | None = None,
                 controller: str | None = None, base_ref: str | None = None,
                 controller_id: str | None = None, controller_epoch: StrictInt | None = None,
-                force_quota: StrictBool = False, review_required: StrictBool = False) -> dict:
+                force_quota: StrictBool = False, review_required: StrictBool = False,
+                reviewed_task_id: str | None = None) -> dict:
     """提交后台任务并立即返回 ID。同一个 request_id 和内容幂等。
 
     必须提供 work_item_id（先 create_work_item）。缺失返回 WORK_ITEM_REQUIRED，不会静默创建根任务。
     审核用 relation=review，related_task_id 指向被审任务；初审没有 Hub 任务的提交时可省略。
-    复审用同一 work_item_id，related_task_id 必须指向原未通过的审核任务 ID，修复版本写入 prompt。
+    复审用同一 work_item_id，related_task_id 指向原未通过的审核，修复版本写入 prompt。
+    只读复审可另传 reviewed_task_id 指向同工作项内的修订任务（continuation、switch 或 rework）。
     返修须 relation=rework 与同一工作项内的 related_task_id。
     review_required=true 标记需要审核的 development，启用并发配置后计入工作项待审上限，不自动派发审核。
     编辑时可用 context.payload.work_scope 指明 goal 和 files（仓库相对路径）。TASK_OVERLAP 表示未入队，核对原任务后再决定。
@@ -125,7 +127,7 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
     base_ref：edit_worktree 可选，指定建工作区的基线 ref 或 SHA，默认 HEAD；其他模式、远程节点，以及不在本机 Hub worktree 执行的执行器（远程 Hub、workspace=remote_machine 的插件）传入会报 INVALID_ARGUMENT。
     force_quota：可选布尔值（默认 false）；为 true 时跳过订阅额度用尽拦截（不触发账号切换），不进入幂等摘要；false 时不发送以兼容旧 Hub。"""
     arguments = dict(locals())
-    for optional_key in ('base_ref', 'controller_id', 'controller_epoch'):
+    for optional_key in ('base_ref', 'controller_id', 'controller_epoch', 'reviewed_task_id'):
         if arguments[optional_key] is None:
             arguments.pop(optional_key)  # Unset: keep the request identical to older Hubs.
     if not arguments['force_quota']:

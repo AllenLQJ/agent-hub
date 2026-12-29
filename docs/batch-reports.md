@@ -66,10 +66,22 @@ python -m agent_hub report "$WID" --json
 | `queue_seconds`、`review_queue_seconds` | 入队到占槽的累计秒数，后者只计审核。两路同时等 5 秒会累计为 10 秒 |
 | `worker_seconds`、`busy_seconds` | 各任务占槽时长之和、至少一路执行的总时长。等待人工且仍占槽的时间也包含在内 |
 | `overlap_seconds`、`peak_parallel` | 至少两路同时占槽的区间并集与峰值。三路同时执行 10 秒只计 10 秒重叠 |
-| `rework_count`、`review_count` | 显式 `rework` 的任务数和审核任务数。审核包括沿父链续接的审核，普通续接不计返工 |
+| `review_count`、`review_worker_seconds` | 审核任务数和审核累计占槽秒数，含沿父链续接的审核。仅标为开发的只读任务不自动算作审核 |
+| `rework_count`、`explicit_rework_count` | 返工总次数及其中显式 `rework` 的次数。旧版只有显式次数，读取旧报告时保留原口径 |
 | `active_tasks`、`untimed_tasks`、`event_fallback_tasks` | 在途、无有效区间的终态、使用旧版运行事件起点的数量。旧版数据的排队时间可能含准备工作区耗时 |
 
-在途、中断、远端结果不确定、缺少可信起止记录或时钟倒退的区间不计入耗时。统计范围仅限 Hub 任务。主控在任务以外的准备、验收和人工决策不计入累计占槽。估算节省时间需要可比的串行对照。
+<a id="rework-counts"></a>
+
+返工按修订任务 ID 去重。除显式返工外，还计入符合下列条件的修订。
+
+1. 原只读审核执行成功，留下正式 `FAIL` 结论。之后在同一工作项、同一条开发链上通过 `continuation` 或 `switch` 成功执行了代码修改任务。
+2. 后续只读复审的 `related_task_id` 指向原失败审核，`reviewed_task_id` 指向这次修订。发起复审即可确认修订用途，复审是否通过另算。
+
+`deliver` 自动传递复审关联。手动调用 MCP `submit_task` 时，选 `mode=read_only`、`relation=review`，并填写上述两个任务 ID。只有主控提交或首次审核时省略 `reviewed_task_id`。旧调用和显式空值都不发送该可选字段。若旧会话还看不到此参数，重连本地 MCP 后刷新工具列表。
+
+普通续聊、审核续接、跨项目关联和无证据的主控修改不补计。不读提示词猜测意图，不改原关系、自动返工上限或历史数据。需要旧版显式次数时，读取 `explicit_rework_count`，旧报告缺此字段时再读取 `rework_count`。
+
+在途、中断、远端结果不确定、缺少可信起止记录或时钟倒退的区间不计入耗时。统计范围仅限 Hub 任务。主控在任务以外的准备、验收和人工决策不计入累计占槽。估算节省时间需要可比的串行对照。本人协调、回查和被阻塞的时间在已有交付记录里单列，未知时不从任务空档推算。
 
 ## 5　什么时候会建议模型
 

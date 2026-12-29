@@ -55,7 +55,7 @@ export function milestones(data) {
   }
   let reviewed = false;
   return data.nodes.map(task => {
-    const kind = task.relation || incoming.get(task.id);
+    const kind = task.reviewed_fix ? 'rework' : task.relation || incoming.get(task.id);
     const message = results.get(task.id);
     const result = (message?.text || '').trim();
     const lines = result.split('\n',8).map(line => line.replace(/[*#\x60]/g,'').trim()).filter(Boolean);

@@ -5,6 +5,7 @@ from math import isfinite
 
 from .dashboard import review_task_ids
 from .models import TERMINAL
+from .rework import TASK_LINKS, reviewed_fix_ids
 
 
 def _valid(value):
@@ -44,9 +45,8 @@ def _interval(task, events):
 
 def task_intervals(db, work_item_id):
     """Use one interval validator for both the batch and cross-item reports."""
-    tasks = db.execute("""
-        SELECT id, state, created, json_extract(data,'$.work_relation') AS relation,
-               json_extract(data,'$.parent_id') AS parent,
+    tasks = db.execute(f"""
+        SELECT id, state, created, {TASK_LINKS},
                json_type(data,'$.slot_started') AS slot_type,
                json_extract(data,'$.slot_started') AS slot
         FROM tasks WHERE json_extract(data,'$.work_item_id')=?
@@ -72,11 +72,13 @@ def measure(db, work_item_id):
         WHERE m.work_item_id=? AND json_extract(t.data,'$.work_item_id') IS NOT ?
     """, (work_item_id, work_item_id)).fetchone()[0]
     tasks, intervals = task_intervals(db, work_item_id)
-    reviews = review_task_ids((t['id'], t['parent'], t['relation']) for t in tasks)
+    reviews = review_task_ids((t['id'], t['parent_id'], t['work_relation']) for t in tasks)
+    explicit = sum(t['work_relation'] == 'rework' for t in tasks)
+    fixes = reviewed_fix_ids({t['id']: t for t in tasks})
 
     result = dict(total_tasks=len(tasks), linked_tasks=linked, timed_tasks=0, active_tasks=0,
                   untimed_tasks=0, event_fallback_tasks=0, review_count=len(reviews),
-                  rework_count=sum(t['relation'] == 'rework' for t in tasks),
+                  rework_count=explicit + len(fixes), explicit_rework_count=explicit,
                   elapsed_seconds=None, queue_seconds=0, review_queue_seconds=0,
                   worker_seconds=0, review_worker_seconds=0, development_worker_seconds=0,
                   busy_seconds=0, overlap_seconds=0, peak_parallel=0)

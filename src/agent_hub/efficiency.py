@@ -5,6 +5,7 @@ from statistics import median
 
 from .batch_timing import task_intervals
 from .models import HubError, TERMINAL, redact
+from .rework import reviewed_fix_ids
 
 
 def report(db, request):
@@ -23,8 +24,10 @@ def report(db, request):
         ORDER BY max(t.updated) DESC, m.work_item_id LIMIT ?
     """, [*(chosen or ()), 100 if chosen else 10])]
     groups = defaultdict(list)
+    reviewed = 0
     for wid in items:
-        _, intervals = task_intervals(db, wid)
+        tasks, intervals = task_intervals(db, wid)
+        fixes = reviewed_fix_ids({t['id']: t for t in tasks})
         for ident, role, state, agent, model, created, receipts in db.execute("""
             SELECT t.id,m.relation,t.state,json_extract(t.data,'$.agent'),json_extract(t.data,'$.model'),t.created,
                    json_extract(t.data,'$.resume_receipts')
@@ -33,6 +36,7 @@ def report(db, request):
         """, (wid,)):
             if state not in TERMINAL:
                 continue
+            reviewed += ident in fixes and role != 'rework'
             span = intervals.get(ident)
             # Do not mix approximate legacy starts with measured queue and worker times.
             queue = runtime = None
@@ -48,6 +52,7 @@ def report(db, request):
                          timed=len(timed), interventions=sum(a[4] for a in attempts),
                          median_queue_s=round(median(a[2] for a in timed), 2) if timed else None,
                          median_run_s=round(median(a[3] for a in timed), 2) if timed else None))
+    explicit = sum(r['attempts'] for r in rows if r['relation'] == 'rework')
     return dict(work_items=len(items), selection='explicit' if chosen else 'recent',
-                reworks=sum(r['attempts'] for r in rows if r['relation'] == 'rework'),
+                reworks=explicit + reviewed, explicit_reworks=explicit,
                 interventions=sum(r['interventions'] for r in rows), groups=rows)

@@ -55,7 +55,7 @@ class BatchTimingTests(unittest.TestCase):
         self.finish(last, 9)
         self.assertEqual(self.measure(), dict(
             total_tasks=4, linked_tasks=1, timed_tasks=4, active_tasks=0, untimed_tasks=0,
-            review_count=2, rework_count=1, event_fallback_tasks=1, elapsed_seconds=8,
+            review_count=2, rework_count=1, explicit_rework_count=1, event_fallback_tasks=1, elapsed_seconds=8,
             queue_seconds=12, review_queue_seconds=3, worker_seconds=11,
             review_worker_seconds=6, development_worker_seconds=5, busy_seconds=7,
             overlap_seconds=3, peak_parallel=3))

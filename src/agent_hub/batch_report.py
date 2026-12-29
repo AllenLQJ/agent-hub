@@ -166,15 +166,21 @@ def render_report(report):
     t, a, limits = report['timing'], report['advice'], report['effective_limits']
     elapsed = t['elapsed_seconds']
     span = f'{elapsed:.2f} 秒' if elapsed is not None else '暂无有效时间区间'
+    review_time = f'{t["review_worker_seconds"]:.2f} 秒' if 'review_worker_seconds' in t else '未单列'
+    repairs = f'显式返工 {t["rework_count"]}'
+    if 'explicit_rework_count' in t:
+        explicit = t['explicit_rework_count']
+        repairs = f'返工 {t["rework_count"]} 次（显式 {explicit}，复审确认的续接或切换 {t["rework_count"] - explicit}）'
     lines = [
         f'工作项 {report["work_item_id"]}  类别 {a["category"] or "未设置"}',
         f'批次并发上限 {limits["capacity"]}  批内审核预留 {limits["reserve"]}  '
         f'待审上限 {limits["max_pending"] or "未启用"}',
-        f'任务 {t["total_tasks"]}  审核 {t["review_count"]}  显式返工 {t["rework_count"]}  '
+        f'任务 {t["total_tasks"]}  审核 {t["review_count"]}  {repairs}  '
         f'已计时 {t["timed_tasks"]}  未结束 {t["active_tasks"]}  缺有效时间 {t["untimed_tasks"]}  '
         f'另挂接 {t["linked_tasks"]}',
         f'已计时任务跨度 {span}  累计排队 {t["queue_seconds"]:.2f} 秒'
         f'（其中审核 {t["review_queue_seconds"]:.2f} 秒）',
+        f'审核累计占槽 {review_time}。个人投入和等待时长未采集。',
         f'累计占槽 {t["worker_seconds"]:.2f} 秒  有任务执行 {t["busy_seconds"]:.2f} 秒  '
         f'并行重叠 {t["overlap_seconds"]:.2f} 秒  峰值 {t["peak_parallel"]}',
         '重叠时长只统计至少两路同时占槽的区间。评估节省时间还需串行对照。',

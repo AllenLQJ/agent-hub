@@ -11,6 +11,7 @@ from collections import OrderedDict, defaultdict, deque
 
 from .dashboard import _integer, _string, _text, review_task_ids
 from .models import HubError, TERMINAL
+from .rework import TASK_LINKS, reviewed_fix_ids
 
 
 MAX_NODES = 200
@@ -76,12 +77,10 @@ class DashboardChains:
         # Keep large prompts/results/artifacts out of the all-task graph scan.
         pattern = '%' + q.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
         with self.store.connection() as db:
-            rows = db.execute("""SELECT id,state,created,updated,
+            rows = db.execute(f"""SELECT id,state,created,updated,
                 json_extract(data,'$.agent') AS agent,
                 json_extract(data,'$.controller') AS controller,
-                json_extract(data,'$.parent_id') AS parent_id,
-                json_extract(data,'$.work_relation') AS work_relation,
-                json_extract(data,'$.reviewed_task_id') AS reviewed_task_id,
+                {TASK_LINKS},
                 CASE WHEN json_extract(data,'$.resume_session') THEN 1
                      WHEN length(json_extract(data,'$.resume_session')) > 0 THEN 1 ELSE 0 END AS resumed,
                 ((? = '' OR id LIKE ? ESCAPE '\\' OR json_extract(data,'$.prompt') LIKE ? ESCAPE '\\')
@@ -100,6 +99,8 @@ class DashboardChains:
             except sqlite3.OperationalError:
                 member_rows, item_rows = [], []
         tasks = {row['id']: dict(row) for row in rows}
+        for ident in reviewed_fix_ids(tasks):
+            tasks[ident]['reviewed_fix'] = True
         work_items = {row['id']: dict(row) for row in item_rows}
         task_work = {row['task_id']: dict(row) for row in member_rows if row['task_id'] in tasks}
         neighbors = defaultdict(set)
@@ -224,12 +225,14 @@ class DashboardChains:
         chain_id = component.get('work_item_id') or root
         title = _text(component.get('work_item_title') or root_summary['title'])[:500]
         ordered = sorted(component['members'], key=lambda ident: (tasks[ident]['created'], ident))
+        explicit = sum(tasks[i]['relation'] == 'rework' for i in ordered)
+        reviewed = sum(tasks[i].get('reviewed_fix', False) and tasks[i]['relation'] != 'rework' for i in ordered)
         return dict(latest_summary, id=chain_id, title=title, created=root_summary['created'],
                     updated=component['updated'], root_task_id=root, latest_task_id=latest,
                     work_item_id=component.get('work_item_id'),
                     task_count=len(component['members']),
                     controller=_text(tasks[latest]['controller'])[:64],
-                    rework_count=sum(tasks[ident]['relation'] == 'rework' for ident in ordered),
+                    rework_count=explicit + reviewed, explicit_rework_count=explicit,
                     agents=sorted({_text(tasks[ident]['agent']) for ident in component['members']}),
                     active_count=sum(tasks[ident]['state'] not in TERMINAL for ident in component['members']),
                     member_states=[_text(tasks[ident]['state']) for ident in ordered[-MEMBER_STATES:]],
@@ -403,7 +406,8 @@ class DashboardChains:
         timeline_omitted = False
         review_ids = {ident for ident in selected if tasks[ident]['relation'] == 'review'}
         for ident, detail in self.dashboard.chain_details(selected, review_ids):
-            nodes.append(dict(detail['task'], relation=_text(tasks[ident]['relation'])))
+            nodes.append(dict(detail['task'], relation=_text(tasks[ident]['relation']),
+                              reviewed_fix=tasks[ident].get('reviewed_fix', False)))
             coverages.append(detail.get('capture_coverage') or {})
             for message in detail['messages']:
                 message = dict(message, task_id=ident, agent=detail['task']['agent'])

@@ -37,6 +37,7 @@ class WaitMCPTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIn('context', tools['submit_task'].inputSchema['properties'])
                         self.assertIn('work_item_id', tools['submit_task'].inputSchema['properties'])
                         self.assertIn('review_required', tools['submit_task'].inputSchema['properties'])
+                        self.assertIn('reviewed_task_id', tools['submit_task'].inputSchema['properties'])
                         self.assertTrue(tools['get_work_item_summary'].annotations.readOnlyHint)
                         self.assertTrue(tools['get_batch_report'].annotations.readOnlyHint)
                         self.assertIn('batch_policy', tools['create_work_item'].inputSchema['properties'])

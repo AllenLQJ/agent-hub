@@ -61,6 +61,14 @@ test('history selects four real milestones in chronological order, keeping first
   assert.deepEqual(keySteps([]),[]);
 });
 
+test('a re-reviewed fix is a repair milestone without relabeling ordinary continuations', () => {
+  const follow = {...edit,id:'next',relation:'continuation'};
+  const fix = {...follow,id:'repair',reviewed_fix:true};
+  const steps = milestones({...data,nodes:[edit,follow,fix,review]});
+  assert.deepEqual(steps.map(s=>s.name), ['开发','续接','返工','审核']);
+  assert.equal(steps[2].task.relation,'continuation');
+});
+
 test('timeline spans submission to last update and ignores invalid intervals', () => {
   assert.deepEqual(timeRange([{created:5,updated:10},{created:1,updated:4},{created:15,updated:0}]),
     {start:1,end:10,span:9});

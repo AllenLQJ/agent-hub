@@ -34,7 +34,7 @@ Before the first dispatch of a session, call `list_agents` for availability, mod
 - `succeeded` means the executor finished, not that the work or the review passed. Read the answer.
 - `get_work_item` omits event bodies and `get_events` pages stop at about 32 KB; carry `next_seq` forward. Do not pull either in full unless you need the detail.
 - On a local Hub, `get_work_item_summary(work_item_id=...)` reads the entire work item across attempts. Start with `totals`, `recommendation` and the first rows. Follow `next_cursor` as `cursor` until null. On `SUMMARY_CHANGED`, start over. It neither takes a lease nor runs checks.
-- Local `get_batch_report(work_item_id=...)` returns measured overlap, queue time, explicit rework and advisory first-review comparisons. Check missing evidence and quota before choosing a model. The CLI equivalents are `report <work_item_id>` for timing and `handoff <work_item_id> --json` for all handoff pages.
+- Local `get_batch_report(work_item_id=...)` returns measured overlap, queue time, rework and advisory first-review comparisons. The total includes explicit rework and distinct continuation or switch edits linked by re-review to a formal rejection. Preserve the explicit subtotal. Check missing evidence and quota before choosing a model. Use `report <work_item_id>` for timing and `handoff <work_item_id> --json` for all handoff pages.
 - When a review backlog limit is configured, mark new core development with `review_required=true`. Dispatch the read-only review separately after development finishes. This flag never approves or sends a review.
 
 ### 5. Pin the SHA, check, review
@@ -43,7 +43,7 @@ Before the first dispatch of a session, call `list_agents` for availability, mod
 - **Review**: `submit_task` with `mode="read_only"`, `relation="review"`, `related_task_id=<target_task_id>` and `cwd` set to a detached checkout of the SHA. For initial reviews only, omit `related_task_id` when the commit has no Hub task, such as code the controller wrote. `related_task_id` does not mount the implementation worktree, so put the materials in the prompt.
 
 ### 6. Follow up
-- **Re-review after a failed review**: use a new read-only `submit_task` with the same `work_item_id`, `relation="review"` and `related_task_id=<failed_review_task_id>`. Identify the fixed SHA and original findings in the prompt. Each pass resolves only the review it explicitly targets.
+- **Re-review after a failed review**. Use a new read-only `submit_task` with the same `work_item_id`, `relation="review"` and `related_task_id=<failed_review_task_id>`. For a Hub revision from `continuation`, `switch` or `rework`, also set `reviewed_task_id=<revision_task_id>`. Omit it for a controller-only commit. Identify the fixed SHA and original findings in the prompt. Each pass resolves only the review it explicitly targets.
 - **Rework, same executor**: `continue_task` by default; it keeps the session and commits on the branch of the task it continues.
 - **Rework, new session** (other executor, wrong direction, session gone, conflict with the target branch): `submit_task` with `relation="rework"`, `related_task_id` and `base_ref=<candidate SHA>`.
 - **Change executor**: `switch_executor` on a terminal task (`cancel_task` first and wait for `cancelled`). The child gets a handoff summary, so the prompt only needs the new instruction. Never pass one agent's `session_id` to another.
