@@ -79,6 +79,8 @@ python -m agent_hub report "$WID" --json
 
 `deliver` 自动传递复审关联。手动调用 MCP `submit_task` 时，选 `mode=read_only`、`relation=review`，并填写上述两个任务 ID。只有主控提交或首次审核时省略 `reviewed_task_id`。旧调用和显式空值都不发送该可选字段。若旧会话还看不到此参数，重连本地 MCP 后刷新工具列表。
 
+手动审核和复审时，提示词写 `当前目录检出的提交应为 <SHA>`。审核者核对 `git rev-parse HEAD` 一致后，单独一行回复 `VERDICT: FAIL <SHA>` 或 `VERDICT: PASS <SHA>`。提示词和结论中的 `<SHA>` 都要换成同一个 40 位小写提交号。单写 `FAIL` 无法提供上述正式失败证据。带修订任务编号的复审即使通过，仍需[核验并解除原审核提醒](dashboard.md#review-resolution)。
+
 普通续聊、审核续接、跨项目关联和无证据的主控修改不补计。不读提示词猜测意图，不改原关系、自动返工上限或历史数据。需要旧版显式次数时，读取 `explicit_rework_count`，旧报告缺此字段时再读取 `rework_count`。
 
 在途、中断、远端结果不确定、缺少可信起止记录或时钟倒退的区间不计入耗时。统计范围仅限 Hub 任务。主控在任务以外的准备、验收和人工决策不计入累计占槽。估算节省时间需要可比的串行对照。本人协调、回查和被阻塞的时间在已有交付记录里单列，未知时不从任务空档推算。
