@@ -242,7 +242,12 @@ class Runtime:
 
     def _gemini(self, prompt, data):
         self.quota('gemini')
+        # Deny tools before execution, independently of the user's interactive CLI defaults.
+        actions = ('read_file', 'write_file', 'command', 'read_url', 'execute_url', 'download_url', 'mcp')
+        settings = json.dumps({'toolPermission': 'strict', 'allowNonWorkspaceAccess': False,
+                               'permissions': {'deny': [f'{action}(*)' for action in actions]}})
         cmd = [str(self.bin / 'agy'), '--sandbox', '--no-server', '--disable-slash-commands',
+               '--settings', settings,
                '--model', GEMINI_MODEL, '--output-format', 'stream-json', '--print=',
                '--input-format', 'stream-json']
         request = {'event': 'user', 'message': {'role': 'user', 'content': prompt + '\n' + data}}

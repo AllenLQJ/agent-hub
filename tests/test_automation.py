@@ -215,8 +215,14 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual(self.rt.analyze('codex', packet), ANSWER)
         self.rt._run.assert_called_once()
         cmd, data = self.rt._run.call_args.args
+        settings = cmd[cmd.index('--settings') + 1]
+        self.assertEqual(json.loads(settings), {
+            'toolPermission': 'strict', 'allowNonWorkspaceAccess': False,
+            'permissions': {'deny': ['read_file(*)', 'write_file(*)', 'command(*)', 'read_url(*)',
+                                     'execute_url(*)', 'download_url(*)', 'mcp(*)']}})
         self.assertEqual(cmd, [str(self.rt.bin / 'agy'), '--sandbox', '--no-server',
-                               '--disable-slash-commands', '--model', 'gemini-4-neon-medium',
+                               '--disable-slash-commands', '--settings', settings,
+                               '--model', 'gemini-4-neon-medium',
                                '--output-format', 'stream-json', '--print=', '--input-format', 'stream-json'])
         self.assertTrue(data.endswith('\n'))
         self.assertEqual(data.count('\n'), 1)
