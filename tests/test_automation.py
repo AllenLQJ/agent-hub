@@ -182,3 +182,152 @@ class CenterTest(unittest.TestCase):
         runtime._run = Mock(return_value='')
         with self.assertRaises(RuntimeError):
             runtime.publish('a'*64, ANSWER)
+
+
+def stream(*events):
+    return '\n'.join(json.dumps(event) for event in events)
+
+
+INIT = dict(event='init', init=dict(model='gemini-4-neon-medium'))
+RESULT = dict(event='result', result=dict(status='SUCCESS', num_turns=1, response=json.dumps(ANSWER)))
+LOGIN = 'Logged in using ChatGPT'
+
+
+class RoutingTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.rt = Runtime(Path(tmp.name))
+        self.codex = dict(available=True, quota=dict(pool='codex', state='exhausted'))
+        self.agy = dict(available=True, quota=dict(pool='antigravity_gemini', state='normal'))
+        client = patch('agent_hub.automation_runtime.Client')
+        self.addCleanup(client.stop)
+        self.rpc = client.start().return_value.request
+        self.rpc.return_value = dict(result=dict(codex=self.codex, antigravity=self.agy))
+        self.rt._run = Mock(return_value=stream(INIT, RESULT))
+
+    def test_training_fallback(self):
+        from agent_hub.automation_runtime import PROMPT
+        packet = dict(SAMPLE, 新增=3)
+        self.rt._run.return_value = stream(
+            INIT, dict(event='step_update', step_update=dict(step_type='user_input')),
+            dict(event='step_update', step_update=dict(step_type='agent_response')), RESULT)
+        self.assertEqual(self.rt.analyze('codex', packet), ANSWER)
+        self.rt._run.assert_called_once()
+        cmd, data = self.rt._run.call_args.args
+        self.assertEqual(cmd, [str(self.rt.bin / 'agy'), '--sandbox', '--no-server',
+                               '--disable-slash-commands', '--model', 'gemini-4-neon-medium',
+                               '--output-format', 'stream-json', '--print=', '--input-format', 'stream-json'])
+        self.assertTrue(data.endswith('\n'))
+        self.assertEqual(data.count('\n'), 1)
+        self.assertEqual(json.loads(data), dict(event='user', message=dict(
+            role='user', content=PROMPT + '\n' + json.dumps(packet, ensure_ascii=False))))
+        self.assertEqual([c.args[1]['tool'] for c in self.rpc.call_args_list], ['list_agents'] * 2)
+
+    def test_approval_covers_agy(self):
+        self.rt.bin.mkdir(parents=True)
+        for name in ('codex', 'node', 'agy'):
+            (self.rt.bin / name).write_text(name)
+        job = dict(JOB, recipe='demo')
+        before = self.rt.programs(job)
+        (self.rt.bin / 'agy').write_text('replacement')
+        self.assertNotEqual(before, self.rt.programs(job))
+
+    def test_wrong_pool_unavailable_and_uncertain(self):
+        for agent, pool in [(self.codex, 'codex'), (self.agy, 'antigravity_gemini')]:
+            original = agent.copy()
+            for state in ['unknown', 'tight', 'normal' if agent is self.codex else 'exhausted']:
+                agent['quota'] = dict(pool=pool, state=state)
+                if state == 'normal':
+                    agent['quota']['pool'] = 'other'
+                with self.assertRaises(PermissionError):
+                    self.rt._model('new', 'data')
+            agent.update(original, available=False)
+            with self.assertRaises(PermissionError):
+                self.rt._model('new', 'data')
+            agent.update(original)
+        self.agy['model'] = 'claude'
+        with self.assertRaises(PermissionError):
+            self.rt._model('new', 'data')
+        del self.agy['model']
+        self.agy['quota']['pool'] = 'antigravity_claude_gpt'
+        with self.assertRaises(PermissionError):
+            self.rt._model('new', 'data')
+        self.rt._run.assert_not_called()
+
+    def test_new_task_runtime_limit(self):
+        self.codex['quota']['state'] = 'normal'
+        for error in [dict(code='usage_limit_reached'),
+                      dict(message='You’ve hit your usage limit. Upgrade to Pro or try again at noon.')]:
+            events = stream(dict(type='error', **error), dict(type='turn.failed', error=error))
+            self.rt._run = Mock(side_effect=[LOGIN, events, stream(INIT, RESULT)])
+            self.assertEqual(self.rt._model('new', 'data'), json.dumps(ANSWER))
+            self.assertEqual(self.rt._run.call_count, 3)
+            self.assertEqual(json.loads(self.rt._run.call_args.args[1])['message']['content'], 'new\ndata')
+
+    @patch('agent_hub.automation_runtime.subprocess.Popen')
+    def test_nonzero_codex_exit(self, popen):
+        del self.rt._run
+        self.codex['quota']['state'] = 'normal'
+        proc = popen.return_value.__enter__.return_value
+
+        def respond(data, timeout):
+            proc.returncode = int(data == b'new\ndata')
+            if not data:
+                return b'', LOGIN.encode()
+            if proc.returncode:
+                return stream(dict(type='turn.failed', error=dict(code='usage_limit_reached'))).encode(), b''
+            return stream(INIT, RESULT).encode(), b''
+
+        proc.communicate.side_effect = respond
+        self.assertEqual(self.rt._model('new', 'data'), json.dumps(ANSWER))
+        self.assertEqual(popen.call_count, 3)
+
+    @patch('agent_hub.automation_runtime.subprocess.Popen')
+    def test_nonzero_stderr_only_accepts_explicit_limit(self, popen):
+        del self.rt._run
+        self.codex['quota']['state'] = 'normal'
+        proc = popen.return_value.__enter__.return_value
+        proc.returncode = 1
+        for error in [b'HTTP 429', b'permission denied', b'quota exceeded', b'not logged in']:
+            proc.communicate.return_value = b'', error
+            with self.assertRaises(RuntimeError):
+                self.rt._run([str(self.rt.bin / 'codex'), 'exec'])
+        proc.communicate.return_value = b'', b"ERROR: You've hit your usage limit."
+        from agent_hub.automation_runtime import CodexExhausted
+        with self.assertRaises(CodexExhausted):
+            self.rt._run([str(self.rt.bin / 'codex'), 'exec'])
+        self.rpc.assert_not_called()
+
+    def test_no_other_fallback(self):
+        self.codex['quota']['state'] = 'normal'
+        quota = dict(type='turn.failed', error=dict(code='usage_limit_reached'))
+        for failure in [TimeoutError(), PermissionError(), RuntimeError('usage limit reached'),
+                        stream(dict(type='turn.failed', error=dict(message='429 rate limit exceeded'))),
+                        stream(dict(type='turn.failed', error=dict(message='login required'))),
+                        stream(dict(type='item.started', item=dict(type='command_execution')), quota),
+                        stream(dict(type='item.completed', item=dict(type='agent_message',
+                                                                    text='usage limit reached')),
+                               dict(type='turn.completed'))]:
+            self.rt._run = Mock(side_effect=[LOGIN, failure])
+            with self.assertRaises((ValueError, RuntimeError, OSError)):
+                self.rt.analyze('codex', SAMPLE)
+            self.assertEqual(self.rt._run.call_count, 2)
+
+    def test_invalid_gemini_fails_closed(self):
+        for events in [(RESULT,), (INIT,), (INIT, RESULT, RESULT), (INIT, INIT, RESULT),
+                       (dict(event='init', init=dict(model='claude')), RESULT),
+                       (INIT, dict(event='tool'), RESULT),
+                       (INIT, dict(event='step_update', step_update=dict(step_type='tool_call')), RESULT)]:
+            self.rt._run.return_value = stream(*events)
+            with self.assertRaises(ValueError):
+                self.rt.analyze('codex', SAMPLE)
+        for change in [dict(num_turns=2), dict(num_turns=True), dict(status='FAILED'),
+                       dict(response=ANSWER), dict(response='{}')]:
+            self.rt._run.return_value = stream(INIT, dict(event='result', result=dict(RESULT['result'], **change)))
+            with self.assertRaises(ValueError):
+                self.rt.analyze('codex', SAMPLE)
+        self.rt._run = Mock(side_effect=TimeoutError)
+        with self.assertRaises(TimeoutError):
+            self.rt.analyze('codex', SAMPLE)
+        self.rt._run.assert_called_once()

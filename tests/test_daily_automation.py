@@ -115,3 +115,30 @@ class DailyTest(unittest.TestCase):
                     ['/usr/bin/python3','-c','pass'], ['/bin/sh','-c','exit']]:
             with self.assertRaises(PermissionError):
                 Runtime(self.root)._run(cmd)
+
+    def test_daily_limit_uses_same_aliases_once(self):
+        del self.rt._codex
+        failure = json.dumps(dict(type='turn.failed', error=dict(message="You've hit your usage limit.")))
+        reply = '\n'.join([json.dumps(dict(event='init', init=dict(model='gemini-4-neon-medium'))),
+                           json.dumps(dict(event='result', result=dict(
+                               status='SUCCESS', num_turns=1, response=json.dumps([ANSWER]))))])
+        self.rt._run.side_effect = [packet(CASE), 'Logged in using ChatGPT', failure, reply, receipt(1)]
+        self.assertEqual(self.tick()['status'], 'done')
+        prepare, login, codex, gemini, apply = self.rt._run.call_args_list
+        self.assertEqual([prepare.args[0][-1], login.args[0][-1], apply.args[0][-1]],
+                         ['--prepare', 'status', '--apply'])
+        self.assertEqual(json.loads(gemini.args[1])['message']['content'], codex.args[1])
+        self.assertNotIn(CASE['key'], codex.args[1])
+        self.assertNotIn(CASE['merchant'], str(gemini.args[0]))
+        self.assertEqual(json.loads(apply.args[1]), [dict(ANSWER, key=CASE['key'])])
+
+    def test_daily_rejects_invalid_fallback_before_apply(self):
+        from agent_hub.automation_runtime import CodexExhausted
+        self.rt.quota.side_effect = CodexExhausted()
+        self.rt._run.return_value = packet(CASE)
+        self.rt._gemini = Mock(return_value=json.dumps([dict(ANSWER, key=CASE['key'])]))
+        with self.assertRaises(ValueError):
+            self.rt.reconcile(Mock())
+        self.rt._codex.assert_not_called()
+        self.rt._gemini.assert_called_once()
+        self.rt._run.assert_called_once()
