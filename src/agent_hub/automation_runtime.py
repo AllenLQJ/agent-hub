@@ -5,8 +5,10 @@ import re
 import stat
 import subprocess
 import tempfile
+from functools import wraps
 from pathlib import Path
 
+from .automation_cli import PATH, TrustedCLI
 from .client import Client
 from . import local_reader
 from .processes import terminate_tree
@@ -129,17 +131,26 @@ class ReviewRejected(RuntimeError):
     pass
 
 
+def _session(method):
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        with self.cli.session():
+            return method(self, *args, **kwargs)
+    return run
+
+
 class Runtime:
     def __init__(self, home):
         self.home = home
+        self.cli = TrustedCLI(home)
         self.bin = home / '.local/bin'
         self.service = home / 'kb/tools/fee_service.py'
         self.policy = home / '.agent-hub/automation/daily/policy.txt'
         self.bridge = home / '.local/share/opengym-mbp/automation/autosync.py'
 
     def programs(self, job):
-        paths = [Path(__file__), Path(__file__).with_name('automation.py'),
-                 Path(__file__).with_name('calendar_rules.py')]
+        paths = [Path(__file__).with_name(name) for name in
+                 ('automation_runtime.py', 'automation_cli.py', 'automation.py', 'calendar_rules.py')]
         if job['recipe'] == 'reconcile':
             paths += local_reader.reader_files(self.home)
             paths += [Path(__file__).with_name('review_batch.py'), self.policy, self.service]
@@ -152,28 +163,24 @@ class Runtime:
             paths += [self.bridge, self.bridge.with_name('weekly.py')]
             if any(stat.S_IMODE(p.lstat().st_mode) & 0o077 for p in paths[-2:]):
                 raise PermissionError('private bridge required')
-        if job['provider'] == 'codex':
-            cli = self.bin / 'codex'
-            paths += [cli, self.bin / 'node']
-            if cli.resolve().suffix == '.js':
-                native = list(cli.resolve().parents[1].glob('node_modules/@openai/codex-*/vendor/*/bin/codex'))
-                if not native:
-                    raise PermissionError('missing bundled CLI')
-                paths += sorted(native)
-        paths += [self.bin / 'agy']
         return [fingerprint(p) for p in paths]
 
+    @_session
     def _run(self, argv, data='', timeout=300):
         service_cmd = (len(argv) == 4 and argv[:3] == ['/usr/bin/python3', '-IB', str(self.service)]
                        and argv[3] in ('--prepare', '--apply'))
+        commands = {str(self.bin / name): name for name in ('codex', 'agy')}
+        name = commands.get(argv[0])
+        if not service_cmd and not name and argv[0] != str(self.bridge):
+            raise PermissionError('unknown program')
+        self.cli.verify([name] if name else ['codex', 'agy'])
         if service_cmd and argv[3] == '--prepare':
             return local_reader.prepare(self.policy.parent, timeout)
-        if not service_cmd and argv[0] not in {str(self.bin / 'codex'), str(self.bin / 'agy'), str(self.bridge)}:
-            raise PermissionError('unknown program')
-        env = {'HOME': str(self.home), 'PATH': f'{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin',
+        command = [str(self.cli.directory / name), *argv[1:]] if name else argv
+        env = {'HOME': str(self.home), 'PATH': PATH,
                'LANG': 'en_US.UTF-8', 'GIT_TERMINAL_PROMPT': '0'}
         with tempfile.TemporaryDirectory() as cwd:
-            with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
+            with subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   start_new_session=True) as proc:
                 try:
@@ -181,6 +188,9 @@ class Runtime:
                 except BaseException:
                     terminate_tree(proc)
                     raise
+                finally:
+                    if name:
+                        self.cli.verify()
                 if len(out) > 1024 * 1024:
                     raise RuntimeError('local command failed')
                 if proc.returncode:
@@ -197,6 +207,7 @@ class Runtime:
                     return out.decode().strip()
                 return (out or err).decode().strip()
 
+    @_session
     def fetch(self, check=False):
         raw = self._run([str(self.bridge), '--check' if check else '--review'])
         if raw in ('已同步记录无变化', '尚无已同步的已结束训练'):
@@ -233,6 +244,7 @@ class Runtime:
         if quota.get('state') != 'normal':
             raise PermissionError('unconfirmed subscription headroom')
 
+    @_session
     def _model(self, prompt, data):
         try:
             self.quota('codex')
@@ -271,6 +283,7 @@ class Runtime:
             raise RuntimeError('unverified publication')
         return 'done'
 
+    @_session
     def _codex(self, prompt, data):
         cli = str(self.bin / 'codex')
         if self._run([cli, 'login', 'status'], timeout=15) != 'Logged in using ChatGPT':
@@ -324,6 +337,7 @@ class Runtime:
                                   charges=[dict(date='2026-11-02', amount=2500, currency='USD',
                                                 refund=False, reason='测试重复扣费')])])
 
+    @_session
     def reconcile(self, guard):
         cmd = ['/usr/bin/python3', '-IB', str(self.service)]
         guard()

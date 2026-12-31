@@ -4,11 +4,13 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .automation_cli import POLICY, ApprovalChanged
 from .automation_runtime import REPLAYED, SAMPLE, Runtime, unique, validate
 from .automation_view import render_status
 from .calendar_rules import latest_daily_slot, latest_slot
@@ -73,8 +75,8 @@ def slot(job, now):
     return latest_slot(now, job['weekday'], job['at'], job['zone'])
 
 
-class ApprovalChanged(PermissionError):
-    pass
+def cli_names(jobs):
+    return ['codex', 'agy'] if any(j['provider'] == 'codex' for j in jobs) else ['agy']
 
 
 class Center:
@@ -85,7 +87,8 @@ class Center:
 
     def fingerprint(self, jobs):
         programs = [self.runtime.programs(job) for job in jobs]
-        data = [str(self.manifest.resolve()), jobs, programs]
+        data = [str(self.manifest.resolve()), hashlib.sha256(self.manifest.read_bytes()).hexdigest(),
+                jobs, programs]
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
     def approve(self, expected, now):
@@ -93,12 +96,18 @@ class Center:
         if expected != self.fingerprint(jobs):
             raise PermissionError('review current fingerprint first')
         previous = read(self.pin) if self.pin.exists() else {'jobs': [], 'since': {}}
-        # Reauthorizing upgraded binaries preserves the activation of unchanged jobs.
+        # Explicit policy changes preserve activation for unchanged jobs.
         since = {j['id']: previous['since'][j['id']] if j in previous['jobs'] else now.timestamp()
                  for j in jobs}
+        with self.runtime.cli.session():
+            self.runtime.cli.verify(cli_names(jobs))
+            if expected != self.fingerprint(jobs) or jobs != read_jobs(self.manifest, daily=self.daily):
+                raise ApprovalChanged()
+            self.runtime.cli.verify(advance=True)
         atomic(self.pin, {'digest': expected, 'since': since, 'jobs': jobs})
 
     def authorized(self, jobs):
+        self.runtime.cli.verify(cli_names(jobs), required=True)
         try:
             consent = read(self.pin)
             if self.fingerprint(jobs) == consent['digest'] and jobs == read_jobs(self.manifest, daily=self.daily):
@@ -113,14 +122,19 @@ class Center:
             out.write(json.dumps(dict(state, job=path.stem)) + '\n')
 
     def execute(self, jobs, job, state, path, now, started):
-        attempts = state['attempts']
         if state['status'] in FINAL or state['retry_at'] > now.timestamp():
             return
+        with self.runtime.cli.session():
+            self._dispatch(jobs, job, state, path, now, started)
+
+    def _dispatch(self, jobs, job, state, path, now, started):
+        attempts = state['attempts']
+        self.authorized(jobs)
         if attempts >= job['max_attempts']:
             state['status'] = 'failed'
             self.record(path, state)
             return
-        self.authorized(jobs)
+        self.runtime.cli.verify(advance=True, required=True)
         previous = dict(state)
         state.update(status='running', last_run=now.isoformat(), attempts=attempts + 1,
                      retry_at=now.timestamp() + 1800)
@@ -219,11 +233,15 @@ def main():
         manifest = root / 'jobs.md'
     rt = Runtime(home)
     center = Center(root, manifest, rt, daily=args.daily)
-    with (root / 'lock').open('a') as lock:
+    with (root / 'lock').open('a') as lock, rt.cli.session():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         now = datetime.now(UTC)
         jobs = read_jobs(manifest, daily=args.daily)
         if args.action == 'inspect':
+            versions = rt.cli.verify(cli_names(jobs))
+            policy = {name: dict(identifier=identifier, team=team, minimum=minimum, version=versions[name])
+                      for name, (identifier, team, minimum) in POLICY.items() if name in versions}
+            print(json.dumps({'Developer ID + hardened runtime': policy}), file=sys.stderr)
             print(json.dumps(jobs), center.fingerprint(jobs))
         elif args.action == 'approve':
             center.approve(args.digest, now)

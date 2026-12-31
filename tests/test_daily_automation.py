@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock
 
+from test_automation_cli import Installation
+
 from agent_hub.automation import Center, read_jobs
 from agent_hub.automation_runtime import Runtime
 
@@ -32,6 +34,7 @@ class DailyTest(unittest.TestCase):
         self.root = Path(tmp.name)
         self.jobs = self.root / 'jobs.md'
         self.write()
+        self.install = Installation(self, self.root)
         self.rt = Runtime(self.root)
         self.rt.policy = self.root / 'policy.txt'
         self.rt.policy.write_text('inert')
@@ -65,6 +68,20 @@ class DailyTest(unittest.TestCase):
         for path in [self.root/'events.jsonl', self.root/'daily-review.state']:
             for private in [CASE['merchant'], CASE['key'], ANSWER['summary'], '1234USD']:
                 self.assertNotIn(private, path.read_text())
+
+    def test_daily_upgrade_and_weekly_floor(self):
+        from agent_hub.automation_cli import VersionRollback
+        pin = self.center.pin.read_bytes()
+        self.install.versions['agy'] = '1.6.7'
+        self.rt._run.side_effect = [packet(), receipt(0)]
+        self.assertEqual(self.tick()['status'], 'done')
+        self.assertEqual(self.center.pin.read_bytes(), pin)
+        self.install.versions['agy'] = '1.6.6'
+        with self.assertRaises(VersionRollback):
+            Runtime(self.root).cli.verify(['agy'])
+        with self.assertRaises(VersionRollback):
+            self.tick(DUE + timedelta(days=1))
+        self.assertEqual(self.rt._run.call_count, 2)
 
     def test_restricted_mode(self):
         with self.assertRaises(ValueError):

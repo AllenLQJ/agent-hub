@@ -3,7 +3,9 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
+
+from test_automation_cli import Installation
 
 from agent_hub.automation import Center, read_jobs, read
 from agent_hub.automation_runtime import Runtime, SAMPLE, validate
@@ -21,7 +23,7 @@ class CenterTest(unittest.TestCase):
         self.root = Path(tmp.name)
         self.path = self.root / 'manifest.md'
         self.write(JOB)
-        self.rt = Mock()
+        self.rt = MagicMock()
         self.rt.programs.return_value = ['safe']
         self.rt.fetch.side_effect = lambda: dict(SAMPLE, snapshot='a'*64)
         self.rt.analyze.return_value = ANSWER
@@ -198,6 +200,7 @@ class RoutingTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.rt = Runtime(Path(tmp.name))
+        Installation(self, self.rt.home)
         self.codex = dict(available=True, quota=dict(pool='codex', state='exhausted'))
         self.agy = dict(available=True, quota=dict(pool='antigravity_gemini', state='normal'))
         client = patch('agent_hub.automation_runtime.Client')
@@ -231,13 +234,11 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual([c.args[1]['tool'] for c in self.rpc.call_args_list], ['list_agents'] * 2)
 
     def test_approval_covers_agy(self):
-        self.rt.bin.mkdir(parents=True)
-        for name in ('codex', 'node', 'agy'):
-            (self.rt.bin / name).write_text(name)
         job = dict(JOB, recipe='demo')
-        before = self.rt.programs(job)
+        self.assertTrue(any(path.endswith('automation_cli.py') for path, digest in self.rt.programs(job)))
         (self.rt.bin / 'agy').write_text('replacement')
-        self.assertNotEqual(before, self.rt.programs(job))
+        with self.assertRaises(PermissionError):
+            self.rt.cli.verify(['agy'])
 
     def test_wrong_pool_unavailable_and_uncertain(self):
         for agent, pool in [(self.codex, 'codex'), (self.agy, 'antigravity_gemini')]:

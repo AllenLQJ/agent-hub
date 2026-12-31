@@ -1,6 +1,6 @@
 # 自动化中心
 
-独立运行 `python -m agent_hub.automation`，需要 macOS、Python 3.10+、本人现有 Hub 后台、订阅登录和本机只读训练桥。默认不安装任务，不改后台、看板或 MCP。示例配置位于本人知识库的 `生活与健康/健身训练/自动化中心.md`，仅识别其中一个标准 JSON 代码块。所有其他文字只供人读。
+独立运行 `python -m agent_hub.automation`，需要 macOS、Python 3.10+、本人现有 Hub 后台、订阅登录和本机只读训练桥。默认不安装任务，不改后台、看板或 MCP。示例配置位于本人知识库的 `生活与健康/健身训练/自动化中心.md`，仅识别其中一个标准 JSON 代码块。其他文字只供人读，整份文件均计入授权指纹。
 
 ```json
 [{"id":"weekly-training","provider":"codex","recipe":"training","enabled":true,"weekday":7,"at":"21:00","zone":"Asia/Shanghai","max_attempts":3,"billing":"subscription-only"}]
@@ -8,9 +8,18 @@
 
 - 先 `inspect`，人工核对任务与程序后用 `approve --digest <指纹>` 授权。首次授权从当前时间起算。改动需重新核准，先确认旧任务没有运行。配置里不能指定命令、网络、输出路径和密钥。每个任务 ID 唯一。weekday 从周一 1 到周日 7。
 - `status` 查看下次运行和最近状态。`check` 只核对真实数据预验。`probe` 只用合成样例测试订阅路由，会占额度，不发布。`tick` 正式执行已到期任务。由独立用户 LaunchAgent 每分钟检查，macOS 休眠或退出登录时会延后。只补最近一个周期，训练桥另做历史增量核对。锁冲突不并发执行。两次重试分别间隔 15 和 30 分钟。中断后至少等待 30 分钟。发布由原训练桥比对快照、重放未核实请求、确认上游。
-- `~/.agent-hub/automation` 私有目录只留任务配置、授权指纹、尝试状态与事件，不保存模型正文。日志不含训练内容。移除授权文件或卸载独立 LaunchAgent 即停用自动调度。不要删除训练桥状态。恢复旧调度前先停新任务。
-- 正式任务保持 `provider=codex` 和 `billing=subscription-only`，无新增配置。直接指定 Gemini 仅限 `recipe=demo` 固定样例，不发布。周任务和每日任务的程序指纹均包含 `~/.local/bin/agy`，启用前需分别重新检查并核准。
-- 这是本机可信用户下的误操作防护。拥有该用户文件写权限的人仍可替换程序或授权状态。本地工具更新后请核对程序变化再重新授权。通过 launchctl bootout 停止现有任务前先确认不在处理中。
+- `~/.agent-hub/automation` 私有目录保存任务配置、授权指纹、共用版本水位、尝试状态与事件，不保存模型正文。日志不含训练内容。移除授权文件或卸载独立 LaunchAgent 即停用自动调度。不要删除训练桥状态。恢复旧调度前先停新任务。
+- 正式任务保持 `provider=codex` 和 `billing=subscription-only`，无新增配置。直接指定 Gemini 仅限 `recipe=demo` 固定样例，不发布。
+
+## 本机 CLI 更新
+
+**首次切换需单独人工核准**。周任务用 `inspect`，每日任务用 `inspect --daily`，分别核对后按原命令授权。旧授权不会迁移。标准输出末项仍是 digest，标准错误另列签名策略和版本。`inspect` 和 `status` 不读业务数据，不写授权或水位。无需新增调度。任务文件、信任模块、业务代码、桥、复核策略等仍按 SHA-256 逐字节核准。
+
+- 只接受本人安全目录下的原生程序。入口为 `~/.local/bin/agy` 和 `~/.local/bin/codex`。Codex 也可沿标准 npm 链接定位到 `~/.local/opt/node-v<版本>-darwin-arm64` 内同包的 arm64 程序。JS 只用于定位，不运行 Node 或包装器。
+- 到期时先取私有临时副本。系统 codesign 校验 Apple Developer ID 证书链、Team、精确标识、增强运行时与权限。Codex 为 `2DC432GLL2 / codex`，仅允许 JIT 和未签名可执行内存两项。agy 为 `EQHXZ8M8AV / cli`，不允许额外权限。验签后在空目录和临时 HOME 核对版本及必需选项，不请求模型。正式调用使用同一副本和系统 PATH，结束即清理。
+- 最低版本分别为 0.180.0 和 1.6.6。仅人工核准或获授权的到期任务通过检查后，才在共用锁下原子提高 `~/.agent-hub/automation/cli-versions` 水位。正常升级不改授权、生效时间或任务记录，不重放。水位损坏或已授权调度缺失水位时停止，先核查本机状态，勿删除水位绕过检查。
+- 签名或权限异常（`SignatureRejected`）、协议不符（`IncompatibleCLI`）、版本回退（`VersionRollback`）均阻断。运行中发现源或副本改变时停止后续发布，不消耗尝试次数，下次重新核验。先核对安装来源和版本，不自动授权或切换模型。
+- 签名不覆盖服务端模型变化，也无法防御已控制本人账户或能篡改本地信任状态的人。通过 launchctl bootout 停止现有任务前先确认不在处理中。
 
 ## 订阅额度回退
 
