@@ -127,7 +127,7 @@ def _gemini_response(stream):
     return answer
 
 
-class ReviewRejected(RuntimeError):
+class ReaderUnavailable(PermissionError):
     pass
 
 
@@ -150,9 +150,13 @@ class Runtime:
 
     def programs(self, job):
         paths = [Path(__file__).with_name(name) for name in
-                 ('automation_runtime.py', 'automation_cli.py', 'automation.py', 'calendar_rules.py')]
+                 ('automation_runtime.py', 'automation_cli.py', 'automation.py', 'calendar_rules.py',
+                  'automation_health.py', 'automation_alerts.py', 'automation_view.py')]
         if job['recipe'] == 'reconcile':
-            paths += local_reader.reader_files(self.home)
+            try:
+                paths += local_reader.reader_files(self.home)
+            except Exception:
+                raise ReaderUnavailable() from None
             paths += [Path(__file__).with_name('review_batch.py'), self.policy, self.service]
             paths += [self.service.with_name(name + '.py') for name in
                       ('fee_review', 'fee_match', 'fee_signals', 'fee_mail', 'personal_fees')]
@@ -338,21 +342,22 @@ class Runtime:
                                                 refund=False, reason='测试重复扣费')])])
 
     @_session
-    def reconcile(self, guard):
+    def reconcile(self, guard, stage=lambda name: None):
         cmd = ['/usr/bin/python3', '-IB', str(self.service)]
+        stage('approval')
         guard()
+        stage('prepare')
         batch = json.loads(self._run([*cmd, '--prepare']), object_pairs_hook=unique)
         pending = review_cases(batch)
         guard()
+        stage('daily_model')
         answers = self.review_answers(pending)
         payload = json.dumps(answers, ensure_ascii=False, allow_nan=False)
         if len(payload.encode()) > 65536:
             raise ValueError('review output too large')
         guard()
-        try:
-            ack = json.loads(self._run([*cmd, '--apply'], payload), object_pairs_hook=unique)
-        except RuntimeError as exc:
-            raise ReviewRejected('recheck batch') from exc
+        stage('apply')
+        ack = json.loads(self._run([*cmd, '--apply'], payload), object_pairs_hook=unique)
         if (not isinstance(ack, dict) or set(ack) != {'new', 'notified'}
                 or type(ack['new']) is not int or ack['new'] != len(answers)
                 or type(ack['notified']) is not bool):

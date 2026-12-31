@@ -339,6 +339,7 @@ class DispatchTest(Fixture):
         with (patch('sys.argv', ['automation', 'tick']), patch.object(Path, 'home', return_value=self.home),
               patch('agent_hub.automation.datetime', wraps=datetime) as clock,
               patch.object(Runtime, 'analyze', return_value=ANSWER) as analyze,
+              patch('agent_hub.automation.notify_mac') as notify,
               patch('sys.stdout', new_callable=io.StringIO), patch('os.umask')):
             clock.now.return_value = self.now
             self.assertEqual(main(), 0)
@@ -349,7 +350,48 @@ class DispatchTest(Fixture):
             self.assertEqual(main(), 0)
             self.install.run.assert_not_called()
             self.assertEqual(analyze.call_count, len(jobs))
+            notify.assert_not_called()
+            from datetime import timedelta
+            clock.now.return_value += timedelta(days=7)
+            native(self.agy, b'wrong publisher')
+            with patch('sys.stderr', new_callable=io.StringIO):
+                self.assertEqual(main(), 2)
+                self.assertEqual(main(), 2)
+            notify.assert_called_once_with()
+            self.assertEqual(analyze.call_count, len(jobs))
         self.assertEqual(center.pin.read_bytes(), pin)
+
+    def test_status_and_tick_diagnostics_under_lock(self):
+        import fcntl
+        from datetime import datetime
+        from agent_hub.automation import main
+        manifest = self.home / 'kb/生活与健康/健身训练/自动化中心.md'
+        manifest.parent.mkdir(parents=True)
+        self.manifest.rename(manifest)
+        center = Center(self.center.root, manifest, self.rt)
+        center.approve(center.fingerprint([self.job]), self.now)
+        native(self.agy, b'wrong publisher')
+        with (patch.object(Path, 'home', return_value=self.home), patch('os.umask'),
+              patch('agent_hub.automation.datetime', wraps=datetime) as clock,
+              patch('agent_hub.automation.notify_mac') as notify,
+              patch('sys.stdout', new_callable=io.StringIO) as out,
+              patch('sys.stderr', new_callable=io.StringIO) as err,
+              patch.object(Runtime, 'fetch') as fetch):
+            clock.now.return_value = self.now
+            with patch('sys.argv', ['automation', 'status']):
+                self.assertEqual(main(), 2)
+                self.assertIn('签名检查', out.getvalue())
+                notify.assert_not_called()
+            with patch('sys.argv', ['automation', 'tick']):
+                with (center.root / 'lock').open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    with self.assertRaises(BlockingIOError):
+                        main()
+                    notify.assert_not_called()
+                self.assertEqual(main(), 2)
+                notify.assert_called_once_with()
+            self.assertNotIn(str(self.home), out.getvalue() + err.getvalue())
+            fetch.assert_not_called()
 
     def test_bad_signature_or_protocol_before_input(self):
         old = self.water.read_bytes()

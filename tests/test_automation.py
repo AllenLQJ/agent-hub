@@ -87,11 +87,11 @@ class CenterTest(unittest.TestCase):
             self.tick()
         self.assertEqual(self.tick(), 'running')
         self.rt.fetch.side_effect = lambda: None
-        self.assertEqual(self.tick(SUNDAY + timedelta(hours=1)), 'empty')
+        self.assertEqual(self.tick(SUNDAY + timedelta(hours=1)), 'unknown')
         self.assertEqual(self.rt.publish.call_count, 1)
 
     def test_retry_limits(self):
-        self.rt.analyze.side_effect = RuntimeError('private text')
+        self.rt.analyze.side_effect = TimeoutError('private text')
         for minutes, expected in [(0, 'retry'), (2, 'retry'), (16, 'retry'), (47, 'failed'), (80, 'failed')]:
             self.assertEqual(self.tick(SUNDAY + timedelta(minutes=minutes)), expected)
         self.assertEqual(self.rt.analyze.call_count, 3)
@@ -154,16 +154,17 @@ class CenterTest(unittest.TestCase):
         self.assertEqual(r.publish('a'*64, ANSWER), 'done')
 
     def test_failure_backoff_after_slow_attempt(self):
-        self.rt.publish.side_effect = RuntimeError('timeout')
+        self.rt.analyze.side_effect = [TimeoutError(), ANSWER]
         with patch('agent_hub.automation.time.monotonic', side_effect=[100, 1100]):
             self.assertEqual(self.tick(), 'retry')
-        self.tick(SUNDAY + timedelta(seconds=1899))
-        self.assertEqual(self.rt.publish.call_count, 1)
-        self.tick(SUNDAY + timedelta(seconds=1901))
-        self.assertEqual(self.rt.publish.call_count, 2)
+        self.assertEqual(self.tick(SUNDAY + timedelta(seconds=1899)), 'retry')
+        self.rt.publish.assert_not_called()
+        self.assertEqual(self.tick(SUNDAY + timedelta(seconds=1901)), 'done')
+        self.rt.publish.assert_called_once()
+        self.assertEqual(self.rt.analyze.call_count, 2)
 
     def test_upgrade_during_retry(self):
-        self.rt.publish.side_effect = [RuntimeError(), 'done']
+        self.rt.analyze.side_effect = [TimeoutError(), ANSWER]
         self.assertEqual(self.tick(), 'retry')
         self.rt.programs.return_value = ['upgraded']
         later = SUNDAY + timedelta(hours=1)
@@ -172,7 +173,44 @@ class CenterTest(unittest.TestCase):
         self.assertEqual(read(self.root / 'weekly-training.state')['attempts'], 1)
         self.center.approve(self.center.fingerprint(read_jobs(self.path)), later)
         self.assertEqual(self.tick(later), 'done')
-        self.assertEqual(self.rt.publish.call_count, 2)
+        self.rt.publish.assert_called_once()
+        self.assertEqual(self.rt.analyze.call_count, 2)
+
+    def test_publish_lost_receipt(self):
+        self.rt.publish.side_effect = RuntimeError('private text')
+        self.assertEqual(self.tick(), 'unknown')
+        self.assertEqual(self.tick(SUNDAY + timedelta(days=1)), 'unknown')
+        self.rt.publish.assert_called_once()
+        self.rt.fetch.assert_called_once()
+
+    def test_review_timeout(self):
+        self.rt.fetch.side_effect = TimeoutError()
+        self.assertEqual(self.tick(), 'unknown')
+        self.assertEqual(self.tick(SUNDAY + timedelta(hours=1)), 'unknown')
+        self.rt.fetch.assert_called_once()
+        self.rt.analyze.assert_not_called()
+
+    def test_model_protocol_error_terminal(self):
+        self.rt.analyze.side_effect = RuntimeError()
+        self.assertEqual(self.tick(), 'failed')
+        self.assertEqual(self.tick(SUNDAY + timedelta(hours=1)), 'failed')
+        self.rt.analyze.assert_called_once()
+        self.rt.publish.assert_not_called()
+
+    def test_final_attempt_publication_loss(self):
+        self.rt.analyze.side_effect = [TimeoutError(), TimeoutError(), ANSWER]
+        self.rt.publish.side_effect = TimeoutError()
+        for minutes, expected in [(0, 'retry'), (16, 'retry'), (47, 'unknown'), (107, 'unknown')]:
+            self.assertEqual(self.tick(SUNDAY + timedelta(minutes=minutes)), expected)
+        self.rt.publish.assert_called_once()
+        self.assertEqual(read(self.root / 'weekly-training.state')['attempts'], 3)
+
+    def test_auth_revoked_in_publish(self):
+        from agent_hub.automation_cli import ApprovalChanged
+        self.rt.publish.side_effect = ApprovalChanged()
+        self.assertEqual(self.tick(), 'unknown')
+        self.assertEqual(self.tick(SUNDAY + timedelta(days=1)), 'unknown')
+        self.rt.publish.assert_called_once()
 
     def test_replayed_receipt(self):
         self.rt.fetch.side_effect = None
@@ -235,7 +273,9 @@ class RoutingTest(unittest.TestCase):
 
     def test_approval_covers_agy(self):
         job = dict(JOB, recipe='demo')
-        self.assertTrue(any(path.endswith('automation_cli.py') for path, digest in self.rt.programs(job)))
+        paths = {Path(path).name for path, digest in self.rt.programs(job)}
+        self.assertTrue({'automation_cli.py', 'automation_alerts.py', 'automation_health.py',
+                         'automation_view.py'} <= paths)
         (self.rt.bin / 'agy').write_text('replacement')
         with self.assertRaises(PermissionError):
             self.rt.cli.verify(['agy'])

@@ -61,7 +61,7 @@ class DailyTest(unittest.TestCase):
         self.assertEqual(self.rt._run.call_count, 2)
         self.assertNotIn(CASE['key'], self.rt._codex.call_args.args[1])
         self.assertIn(CASE['key'], self.rt._run.call_args.args[1])
-        self.assertEqual(self.tick(DUE+timedelta(days=1, hours=4))['status'], 'done')
+        self.assertEqual(self.tick(DUE+timedelta(days=1, hours=4))['status'], 'empty')
         self.assertEqual(self.rt._run.call_args.args[1], '[]')
         self.rt.quota.assert_called_once_with('codex')
         self.assertEqual(self.rt._run.call_count, 4)
@@ -74,7 +74,7 @@ class DailyTest(unittest.TestCase):
         pin = self.center.pin.read_bytes()
         self.install.versions['agy'] = '1.6.7'
         self.rt._run.side_effect = [packet(), receipt(0)]
-        self.assertEqual(self.tick()['status'], 'done')
+        self.assertEqual(self.tick()['status'], 'empty')
         self.assertEqual(self.center.pin.read_bytes(), pin)
         self.install.versions['agy'] = '1.6.6'
         with self.assertRaises(VersionRollback):
@@ -95,18 +95,18 @@ class DailyTest(unittest.TestCase):
     def test_cannot_hide_confirmation(self):
         self.rt._codex.return_value = json.dumps([dict(ANSWER, decision='observe', question='')])
         self.rt._run.side_effect = [packet(CASE), packet(CASE)]
-        self.assertEqual(self.tick()['status'], 'failed')
-        self.assertEqual(self.tick(DUE+timedelta(minutes=20))['status'], 'failed')
+        self.assertEqual(self.tick()['status'], 'unknown')
+        self.assertEqual(self.tick(DUE+timedelta(minutes=20))['status'], 'unknown')
         self.tick(DUE+timedelta(hours=3))
-        self.assertEqual(self.rt._run.call_count, 2)
+        self.rt._run.assert_called_once()
         self.assertTrue(all(c.args[0][-1]=='--prepare' for c in self.rt._run.call_args_list))
 
-    def test_fresh_prepare_after_rejection(self):
+    def test_apply_exception_is_not_proof_of_rejection(self):
         self.rt._run.side_effect = [packet(CASE), RuntimeError('stale'), packet(), receipt(0)]
-        self.assertEqual(self.tick()['status'], 'done')
-        self.assertEqual(self.tick(DUE+timedelta(minutes=20))['status'], 'done')
+        self.assertEqual(self.tick()['status'], 'unknown')
+        self.assertEqual(self.tick(DUE+timedelta(minutes=20))['status'], 'unknown')
         self.assertEqual([c.args[0][-1] for c in self.rt._run.call_args_list],
-                         ['--prepare','--apply','--prepare','--apply'])
+                         ['--prepare','--apply'])
         self.rt._codex.assert_called_once()
 
     def test_reject_surplus_evidence(self):
@@ -119,13 +119,75 @@ class DailyTest(unittest.TestCase):
     def test_no_fallback_on_quota_error(self):
         self.rt._run.return_value = packet(CASE)
         self.rt.quota.side_effect = PermissionError('unavailable')
-        self.assertEqual(self.tick()['status'], 'retry')
+        self.assertEqual(self.tick()['status'], 'unknown')
         self.rt._codex.assert_not_called()
         self.rt._run.assert_called_once()
 
     def test_bad_ack(self):
         self.rt._run.side_effect = [packet(), receipt(1)] * 2
-        self.assertEqual(self.tick()['status'], 'failed')
+        self.assertEqual(self.tick()['status'], 'unknown')
+        self.assertEqual(self.tick(DUE+timedelta(hours=2))['status'], 'unknown')
+        self.assertEqual(self.rt._run.call_count, 2)
+
+    def test_prepare_timeout_cross_midnight(self):
+        self.rt._run.side_effect = TimeoutError()
+        self.assertEqual(self.tick()['status'], 'unknown')
+        self.assertEqual(self.tick(DUE+timedelta(hours=7))['status'], 'unknown')
+        self.rt._run.assert_called_once()
+
+    def test_model_timeout_after_prepare(self):
+        self.rt._run.return_value = packet(CASE)
+        self.rt._codex.side_effect = TimeoutError()
+        self.assertEqual(self.tick()['status'], 'unknown')
+        self.assertEqual(self.tick(DUE+timedelta(hours=1))['status'], 'unknown')
+        self.rt._run.assert_called_once()
+
+    def test_revoked_after_prepare(self):
+        def revoke(*args):
+            self.rt.programs.return_value = ['v2']
+            return packet(CASE)
+        self.rt._run.side_effect = revoke
+        self.assertEqual(self.tick()['status'], 'unknown')
+        self.rt.programs.return_value = ['v1']
+        self.assertEqual(self.tick()['status'], 'unknown')
+        self.rt._run.assert_called_once()
+        self.rt._codex.assert_not_called()
+
+    def test_reader_block_before_running(self):
+        from agent_hub.automation_runtime import ReaderUnavailable
+        self.rt.programs.side_effect = ReaderUnavailable('private')
+        pin = self.center.pin.read_bytes()
+        self.center.notify = Mock()
+        with self.assertRaises(ReaderUnavailable):
+            self.tick()
+        row = self.center.rows(DUE)[0]
+        self.assertEqual((row['status'], row['error'], row['attempts']), ('blocked', 'reader', 0))
+        self.assertEqual(self.center.pin.read_bytes(), pin)
+        self.center.notify.assert_called_once_with()
+        self.rt._run.assert_not_called()
+
+    def test_crash_before_receipt_crosses_due_boundary(self):
+        self.rt._run.side_effect = [packet(), KeyboardInterrupt()]
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick(DUE + timedelta(hours=23, minutes=55))
+        tomorrow = DUE + timedelta(days=1)
+        self.assertEqual(self.tick(tomorrow)['status'], 'running')
+        self.assertEqual(self.tick(tomorrow + timedelta(minutes=30))['status'], 'unknown')
+        self.assertEqual(self.tick(tomorrow + timedelta(hours=2))['status'], 'unknown')
+        self.assertEqual(self.rt._run.call_count, 2)
+
+    def test_partial_and_missing_source_preserve_done(self):
+        self.center.notify = Mock()
+        self.rt._run.side_effect = [packet().replace('"ok"', '"partial"'), receipt(0),
+                                    packet().replace('"ok"', '"empty"'), receipt(0)]
+        for _ in range(2):
+            self.assertEqual(self.tick()['status'], 'partial')
+        self.center.notify.assert_not_called()
+        for _ in range(2):
+            self.assertEqual(self.tick(DUE + timedelta(days=1))['status'], 'empty_scan')
+        self.center.notify.assert_called_once_with()
+        self.assertEqual(self.rt._run.call_count, 4)
+        self.assertEqual(json.loads((self.root / 'daily-review.state').read_text())['status'], 'done')
 
     def test_only_fixed_commands(self):
         for cmd in [['/usr/bin/python3','-IB',str(self.rt.service),'--sync'],

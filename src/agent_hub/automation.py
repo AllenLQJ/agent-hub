@@ -2,35 +2,43 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .automation_cli import POLICY, ApprovalChanged
-from .automation_runtime import REPLAYED, SAMPLE, Runtime, unique, validate
-from .automation_view import render_status
-from .calendar_rules import latest_daily_slot, latest_slot
+from .automation_alerts import notify_mac, observe
+from .automation_cli import POLICY, ApprovalChanged, SignatureRejected, IncompatibleCLI, VersionRollback, InvalidWatermark
+from .automation_health import current_status, slot
+from .automation_runtime import REPLAYED, SAMPLE, ReaderUnavailable, Runtime, unique, validate
+from .automation_view import STAGES, render_status
 
 UTC = timezone.utc
-FINAL = {'done', 'empty', 'failed'}
 KEYS = {'id', 'provider', 'recipe', 'enabled', 'weekday', 'at', 'zone', 'max_attempts', 'billing'}
 
 
 def read_jobs(path, *, daily=False):
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 32768:
         raise ValueError('invalid manifest')
+    if daily and (path.stat().st_mode & 0o077 or path.stat().st_uid != os.getuid()):
+        raise PermissionError('private manifest required')
     text = path.read_text(encoding='utf-8')
     blocks = re.findall(r'(?ms)^```json\n(.*?)\n```$', text)
     if len(blocks) != 1:
         raise ValueError('expected one JSON block')
     jobs = json.loads(blocks[0], object_pairs_hook=unique)
+    return validate_jobs(jobs, daily)
+
+
+def validate_jobs(jobs, daily):
     if not isinstance(jobs, list) or not 1 <= len(jobs) <= 32:
         raise ValueError('invalid job list')
-    if daily and (len(jobs) != 1 or path.stat().st_mode & 0o077 or path.stat().st_uid != os.getuid()):
+    if daily and len(jobs) != 1:
         raise PermissionError('one private local daily job required')
     seen = set()
     for job in jobs:
@@ -69,10 +77,14 @@ def read(path):
     return json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique)
 
 
-def slot(job, now):
-    if job['recipe'] == 'reconcile':
-        return latest_daily_slot(now, job['at'], job['zone'])
-    return latest_slot(now, job['weekday'], job['at'], job['zone'])
+def block_reason(exc):
+    if isinstance(exc, ReaderUnavailable):
+        return 'reader'
+    if isinstance(exc, SignatureRejected):
+        return 'signature'
+    if isinstance(exc, (IncompatibleCLI, VersionRollback, InvalidWatermark)):
+        return 'version'
+    return 'approval'
 
 
 def cli_names(jobs):
@@ -80,7 +92,10 @@ def cli_names(jobs):
 
 
 class Center:
-    def __init__(self, root, manifest, runtime, *, daily=False):
+    def __init__(self, root, manifest, runtime, *, daily=False, notify=None):
+        self.notify = notify
+        self.last_rows = []
+        self.problem = None
         self.daily = daily
         self.root, self.manifest, self.runtime = root, manifest, runtime
         self.pin = root / 'consent.json'
@@ -119,6 +134,8 @@ class Center:
             if (consent['jobs'] == jobs == read_jobs(self.manifest, daily=self.daily)
                     and self.fingerprint(jobs) == consent['digest']):
                 return consent['since']
+        except ReaderUnavailable:
+            raise
         except (OSError, ValueError, KeyError) as exc:
             raise ApprovalChanged('approval unavailable') from exc
         raise ApprovalChanged('configuration or runtime changed')
@@ -128,33 +145,34 @@ class Center:
         with (self.root / 'events.jsonl').open('a', encoding='utf-8') as out:
             out.write(json.dumps(dict(state, job=path.stem)) + '\n')
 
-    def execute(self, jobs, job, state, path, now, started):
-        if state['status'] in FINAL or state['retry_at'] > now.timestamp():
-            return
-        with self.runtime.cli.session():
-            self._dispatch(jobs, job, state, path, now, started)
-
     def _dispatch(self, jobs, job, state, path, now, started):
         attempts = state['attempts']
         self.authorized(jobs)
         if attempts >= job['max_attempts']:
-            state['status'] = 'failed'
+            state.update(status='failed', retry_at=0, error='limit')
             self.record(path, state)
             return
         self.runtime.cli.verify(advance=True, required=True)
         previous = dict(state)
+        state.pop('error', None)
         state.update(status='running', last_run=now.isoformat(), attempts=attempts + 1,
                      retry_at=now.timestamp() + 1800)
         self.record(path, state)
+        phase = 'approval'
+
+        def stage(name):
+            nonlocal phase
+            phase = name
+
         try:
             self.authorized(jobs)
             if self.daily:
-                counts = self.runtime.reconcile(lambda: self.authorized(jobs))
+                phase = 'prepare'
+                counts = self.runtime.reconcile(lambda: self.authorized(jobs), stage)
                 state.update(status='done', retry_at=0, counts=counts)
-                state.pop('error', None)
-                # Do not transform a receipt logging failure into a repeated application.
             else:
                 training = job['recipe'] == 'training'
+                phase = 'review'
                 packet = self.runtime.fetch() if training else dict(SAMPLE)
                 if packet is REPLAYED:
                     result = 'done'
@@ -162,60 +180,146 @@ class Center:
                     result = 'empty'
                 else:
                     snapshot = packet.pop('snapshot', None)
+                    phase = 'approval'
                     self.authorized(jobs)
+                    phase = 'model'
                     answer = validate(self.runtime.analyze(job['provider'], packet))
+                    phase = 'approval'
                     self.authorized(jobs)
+                    phase = 'publish'
                     result = self.runtime.publish(snapshot, answer) if training else 'done'
                     if result not in ('done', 'empty'):
                         raise ValueError('unverified result')
                 state.update(status=result, retry_at=0)
-                state.pop('error', None)
-        except ApprovalChanged:
-            self.record(path, previous)
-            raise
         except Exception as exc:
-            failed_at = now.timestamp() + (time.monotonic() - started)
-            state.update(status='failed' if attempts + 1 >= job['max_attempts'] else 'retry',
-                         retry_at=failed_at + 900 * (attempts + 1), error=type(exc).__name__)
+            # Only a validated incremental training snapshot (or demo) can be
+            # regenerated before publication. Daily preparation can book entries.
+            if phase == 'approval' or (phase == 'model' and isinstance(exc, ApprovalChanged)):
+                self.record(path, previous)
+                raise
+            if phase == 'model':
+                transient = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError))
+                state.update(status='failed', retry_at=0, error='model')
+                if transient and attempts + 1 < job['max_attempts']:
+                    failed_at = now.timestamp() + (time.monotonic() - started)
+                    state.update(status='retry', error='model_timeout',
+                                 retry_at=failed_at + 900 * (attempts + 1))
+            else:
+                state.update(status='unknown', retry_at=0, error=phase)
         self.record(path, state)
 
+    def _schedule(self):
+        if self.pin.is_symlink() or not self.pin.is_file():
+            raise ApprovalChanged()
+        consent = read(self.pin)
+        jobs = validate_jobs(consent['jobs'], self.daily)
+        since = consent['since']
+        if (not re.fullmatch('[a-f0-9]{64}', consent['digest'])
+                or set(since) != {job['id'] for job in jobs}
+                or any(type(t) not in (int, float) or not math.isfinite(t) or t < 0
+                       for t in since.values())):
+            raise ApprovalChanged()
+        return jobs, since
+
+    def _advance(self, jobs, job, path, state, status, stamp, now, started):
+        if status in ('waiting', 'overdue'):
+            state = dict(slot=stamp, status='idle', attempts=0, retry_at=0)
+        if status in ('waiting', 'overdue', 'retry') and state['retry_at'] <= now.timestamp():
+            with self.runtime.cli.session():
+                self._dispatch(jobs, job, state, path, now, started)
+        elif status == 'unknown' and state.get('status') in ('running', 'retry'):
+            if state['slot'] < stamp:
+                state = dict(slot=stamp, attempts=0)
+            state.update(status='unknown', retry_at=0, error='interrupted')
+            self.record(path, state)
+        return state
+
+    def _row(self, job, current, state, status, reason):
+        following = current + timedelta(days=1 if self.daily else 7)
+        attempts = state.get('attempts', 0)
+        row = dict(job, status=status, attempts=attempts if type(attempts) is int else 0, error=reason)
+        for key in ('slot', 'retry_at'):
+            if key in state:
+                row[key] = state[key]
+        if state.get('last_run'):
+            row['last_run'] = datetime.fromisoformat(state['last_run']).astimezone(current.tzinfo).isoformat()
+        if isinstance(state.get('counts'), dict):
+            row['counts'] = {key: state['counts'][key]
+                             for key in ('reviewed', 'confirm', 'notified', 'partial', 'empty_scan')
+                             if type(state['counts'].get(key)) is int}
+        if status in ('running', 'retry'):
+            following = datetime.fromtimestamp(state['retry_at'], current.tzinfo)
+        elif status in ('waiting', 'overdue', 'blocked'):
+            following = current
+        row['next_run'] = following.isoformat() if job['enabled'] else '—'
+        return row
+
     def rows(self, now, tick=False):
+        self.last_rows = []
+        self.problem = None
         started = time.monotonic()
-        jobs = read_jobs(self.manifest, daily=self.daily)
-        # Tick is cheap between due slots. Verify all executable bytes immediately
-        # before dispatch and again before publication, not every minute.
-        since = read(self.pin)['since'] if tick else self.authorized(jobs)
-        if tick and read(self.pin)['jobs'] != jobs:
-            raise PermissionError('configuration changed')
+        jobs, since = self._schedule()
+        problem = None
+        try:
+            if jobs != read_jobs(self.manifest, daily=self.daily):
+                raise ApprovalChanged()
+            if not tick:
+                self.authorized(jobs)
+        except Exception as exc:
+            problem = exc
+
+        if problem:
+            self.problem = block_reason(problem)
         rows = []
+        # A shared signing failure can block all 32 jobs. Reserve each marker
+        # independently but request the fixed system message just once per tick.
+        notified = False
+
+        def notify_once():
+            nonlocal notified
+            if not notified:
+                notified = True
+                self.notify()
+
+        failure = problem
         for job in jobs:
-            path = self.root / (job['id'] + '.state')
             current = slot(job, now)
-            state = read(path) if path.exists() else {}
+            stamp = current.timestamp()
             activation = since[job['id']]
-            if state.get('slot', 0) < activation:
-                state = {}
-            if tick and job['enabled'] and current.timestamp() >= activation:
-                if state.get('slot', 0) < current.timestamp():
-                    state = dict(slot=current.timestamp(), status='idle', attempts=0, retry_at=0)
-                if state['slot'] == current.timestamp():
-                    self.execute(jobs, job, state, path, now, started)
-                    # The daily caller may wake only once. On stale evidence or invalid
-                    # answers rerun preparation once, never reuse an old decision.
-                    if (self.daily and state['status'] == 'retry'
-                            and state.get('error') in ('ValueError', 'JSONDecodeError', 'ReviewRejected')):
-                        state['retry_at'] = 0
-                        self.execute(jobs, job, state, path, now, started)
-            following = current + timedelta(days=1 if self.daily else 7)
-            row = dict(job, **state)
-            if row.get('last_run'):
-                row['last_run'] = datetime.fromisoformat(row['last_run']).astimezone(current.tzinfo).isoformat()
-            row.setdefault('status', 'idle')
-            row.setdefault('attempts', 0)
-            if row['status'] in ('running', 'retry'):
-                following = datetime.fromtimestamp(row['retry_at'], current.tzinfo)
-            row['next_run'] = following.isoformat() if job['enabled'] else '—'
+            due = job['enabled'] and stamp >= activation
+            path = self.root / (job['id'] + '.state')
+            marker = path.with_suffix('.health')
+            state = {}
+            reason = 'state'
+            try:
+                state = read(path) if path.exists() else {}
+                status = current_status(job, state, activation, now)
+                reason = None
+                if problem and status in ('waiting', 'overdue', 'retry'):
+                    raise problem
+                if tick and due:
+                    state = self._advance(jobs, job, path, state, status, stamp, now, started)
+                    status = current_status(job, state, activation, now)
+                if (state.get('slot') != stamp or not due) and status not in ('running', 'unknown'):
+                    state = {}
+                reason = state.get('error')
+                if not tick and status in ('waiting', 'overdue', 'retry') and marker.exists():
+                    incident = read(marker)
+                    if incident.get('slot') == stamp and incident.get('status') == 'blocked':
+                        status, reason = 'blocked', incident.get('reason')
+                reason = reason if reason in STAGES else None
+                row = self._row(job, current, state, status, reason)
+            except Exception as exc:
+                failure = failure or exc
+                status, reason = 'blocked', reason if reason == 'state' else block_reason(exc)
+                row = self._row(job, current, {}, status, reason)
+            if tick and due:
+                observe(marker, stamp, status, reason,
+                        notify_once if self.notify is not None else None)
             rows.append(row)
+        self.last_rows = rows
+        if tick and failure:
+            raise failure
         return rows
 
 
@@ -239,10 +343,30 @@ def main():
     if args.daily:
         manifest = root / 'jobs.md'
     rt = Runtime(home)
-    center = Center(root, manifest, rt, daily=args.daily)
+    center = Center(root, manifest, rt, daily=args.daily,
+                    notify=notify_mac if args.action == 'tick' else None)
     with (root / 'lock').open('a') as lock, rt.cli.session():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         now = datetime.now(UTC)
+        if args.action in ('status', 'tick'):
+            try:
+                rows = center.rows(now, tick=args.action == 'tick')
+            except Exception:
+                if center.last_rows:
+                    print(render_status(center.last_rows))
+                print('自动化阻塞，请检查核准、签名与本机状态', file=sys.stderr)
+                return 2
+            print(render_status(rows))
+            for row in rows:
+                if 'counts' in row:
+                    print(json.dumps(row['counts'], sort_keys=True))
+            if center.problem:
+                print(STAGES[center.problem] + '未通过，请核对授权与本机组件', file=sys.stderr)
+                return 2
+            if any(row['status'] == 'blocked' for row in rows):
+                return 2
+            return int(any(row['status'] in ('retry', 'failed', 'unknown', 'overdue', 'partial', 'empty_scan')
+                           for row in rows))
         jobs = read_jobs(manifest, daily=args.daily)
         if args.action == 'inspect':
             versions = rt.cli.verify(cli_names(jobs))
@@ -267,14 +391,6 @@ def main():
                 raise PermissionError('no active training recipe')
             center.authorized(jobs)
             print('Bridge preview OK' if rt.fetch(check=True) else 'Bridge empty OK')
-        else:
-            rows = center.rows(now, tick=args.action == 'tick')
-            print(render_status(rows))
-            for row in rows:
-                if 'counts' in row:
-                    print(json.dumps(row['counts'], sort_keys=True))
-            if any(row['status'] in ('retry', 'failed') and row['enabled'] for row in rows):
-                return 1
     return 0
 
 
@@ -283,5 +399,5 @@ if __name__ == '__main__':
         raise SystemExit(main())
     except BlockingIOError:
         raise SystemExit('busy') from None
-    except Exception as exc:
-        raise SystemExit('Automation blocked: ' + type(exc).__name__) from None
+    except Exception:
+        raise SystemExit('自动化阻塞，请检查核准、签名与本机状态') from None

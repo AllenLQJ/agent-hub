@@ -20,10 +20,32 @@ STATUS_LABELS: dict[str, str] = {
     'idle': '空闲',
     'running': '运行中',
     'done': '已完成',
-    'empty': '无任务',
-    'retry': '重试中',
+    'empty': '无新增',
+    'waiting': '待执行',
+    'overdue': '逾期未启动',
+    'partial': '部分完成',
+    'empty_scan': '未读到来源',
+    'unknown': '结果待核',
+    'retry': '等待重试',
     'failed': '失败',
     'blocked': '阻塞',
+}
+
+STAGES = {
+    'state': '状态读取', 'approval': '核准或程序检查', 'signature': '签名检查', 'version': '版本检查',
+    'reader': '读取器检查', 'prepare': '费用准备', 'daily_model': '费用准备后的复核',
+    'apply': '费用提交', 'review': '训练同步', 'publish': '训练发布',
+    'model': '模型分析', 'limit': '尝试次数已用尽', 'interrupted': '运行中断',
+}
+GUIDANCE = {
+    'running': '正在处理，请等待回执',
+    'overdue': '本期无启动记录，请检查定时入口',
+    'retry': '模型连接暂时异常，请等待自动重试',
+    'partial': '部分来源未读取，结果可能遗漏，请核对来源',
+    'empty_scan': '无法确认是否有新增，请检查来源和读取权限',
+    'unknown': '缺少完整回执，请核对实际结果，勿重复提交',
+    'failed': '本期已停止，请检查订阅和运行环境',
+    'blocked': '请核对授权、组件版本和权限',
 }
 
 MISSING = '—'
@@ -68,7 +90,12 @@ def _format_cell(key: str, row: Mapping[str, object]) -> str:
     if not cleaned:
         return MISSING
     if key == 'status':
-        return STATUS_LABELS.get(cleaned.lower(), cleaned)
+        status = cleaned.lower()
+        label = STATUS_LABELS.get(status, cleaned)
+        if status in GUIDANCE:
+            stage = STAGES.get(str(row.get('error')), '')
+            return ' · '.join(filter(None, (label, stage, GUIDANCE[status])))
+        return label
     return cleaned
 
 
