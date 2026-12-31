@@ -311,7 +311,7 @@ class Center:
             path = self.root / (job['id'] + '.state')
             marker = path.with_suffix('.health')
             state = {}
-            reason = 'state'
+            reading_state = True
             try:
                 state = read(path, missing_ok=True)
                 if state is None:
@@ -320,7 +320,7 @@ class Center:
                     # An empty receipt could conceal a completed submission.
                     raise ValueError('invalid empty state')
                 status = current_status(job, state, activation, now)
-                reason = None
+                reading_state = False
                 if problem and status in ('waiting', 'overdue', 'retry'):
                     raise problem
                 if tick and due:
@@ -328,6 +328,9 @@ class Center:
                     status = current_status(job, state, activation, now)
                 if (state.get('slot') != stamp or not due) and status not in ('running', 'unknown'):
                     state = {}
+                # Record and presentation failures are distinct from approval
+                # failures, including a damaged notification marker on status.
+                reading_state = True
                 reason = state.get('error')
                 if not tick and status in ('waiting', 'overdue', 'retry'):
                     incident = read(marker, missing_ok=True) or {}
@@ -339,7 +342,7 @@ class Center:
                 row = self._row(job, current, state, status, reason)
             except Exception as exc:
                 failure = failure or exc
-                status, reason = 'blocked', reason if reason == 'state' else block_reason(exc)
+                status, reason = 'blocked', 'state' if reading_state else block_reason(exc)
                 row = self._row(job, current, {}, status, reason)
             if tick and due:
                 observe(marker, stamp, status, reason,

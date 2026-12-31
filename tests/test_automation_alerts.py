@@ -77,6 +77,25 @@ class IncidentTest(unittest.TestCase):
             self.center().rows(SUNDAY, tick=True)
         self.notify.assert_not_called()
 
+    def test_bad_incident_identifies_state_without_reauthorizing(self):
+        from agent_hub.automation_view import render_status
+        for data, mode in [('private invalid json', 0o600), ('{}', 0o644)]:
+            with self.subTest(mode=mode):
+                self.marker.write_text(data)
+                self.marker.chmod(mode)
+                row = self.center().rows(SUNDAY)[0]
+                self.assertEqual((row['status'], row['error']), ('blocked', 'state'))
+                text = render_status([row])
+                self.assertIn('状态读取', text)
+                self.assertIn('本机状态文件', text)
+                self.assertNotIn('核对授权', text)
+                self.assertNotIn('核准或程序检查', text)
+                self.assertNotIn('private', text)
+                self.assertEqual(self.marker.read_text(), data)
+                self.assertEqual(self.center().pin.read_bytes(), self.pin)
+        self.rt.fetch.assert_not_called()
+        self.notify.assert_not_called()
+
     def test_delivery_failure_does_not_replay(self):
         self.notify.side_effect = TimeoutError('private')
         self.rt.fetch.side_effect = TimeoutError()

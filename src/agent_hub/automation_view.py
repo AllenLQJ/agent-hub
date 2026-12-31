@@ -110,7 +110,9 @@ def _format_cell(key: str, row: Mapping[str, object]) -> str:
         label = STATUS_LABELS.get(status, cleaned)
         if status in GUIDANCE:
             stage, _, fault = (safe_reason(row.get('error')) or '').partition('.')
-            return ' · '.join(filter(None, (label, STAGES.get(stage), FAULTS.get(fault), GUIDANCE[status])))
+            hint = ('请核对本机状态文件和读取权限，勿直接重跑'
+                    if stage == 'state' else GUIDANCE[status])
+            return ' · '.join(filter(None, (label, STAGES.get(stage), FAULTS.get(fault), hint)))
         return label
     return cleaned
 
