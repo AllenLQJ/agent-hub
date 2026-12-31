@@ -439,6 +439,10 @@ class DashboardHTTP:
             if not self.authenticated(handler):
                 return self.error(handler, 401, 'UNAUTHORIZED')
             renew = self.renewal_cookie(handler)
+            if path == '/dashboard/api/v1/automation-health':
+                self.query(query, set())
+                from .dashboard_automation import notices
+                return self.send(handler, 200, notices(self.service.root), cookie=renew)
             conditional = bool(re.fullmatch(r'/dashboard/api/v1/(?:(?:chains|tasks)(?:/[A-Za-z0-9_-]{1,128})?|overview)', path))
             requested = handler.headers.get('If-None-Match')
             version, fresh = self.fresh_etag(handler.path) if conditional else (None, None)

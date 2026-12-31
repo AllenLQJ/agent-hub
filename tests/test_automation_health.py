@@ -38,6 +38,10 @@ class HealthTest(unittest.TestCase):
             self.assertEqual(current_status(JOB, state, 0, SUNDAY), 'unknown')
 
     def test_safe_guidance(self):
+        message = render_status([dict(status='unknown', error='publish.timeout')])
+        self.assertIn('训练发布', message)
+        self.assertIn('超时', message)
+        self.assertNotIn('secret', render_status([dict(status='unknown', error='publish.secret')]))
         for status, hint in [('running', '等待回执'), ('failed', '请检查'), ('unknown', '勿重复提交'),
                              ('partial', '遗漏'), ('empty_scan', '读取权限'), ('blocked', '授权')]:
             output = render_status([dict(status=status, error='secret')])

@@ -27,6 +27,7 @@ STATUS_LABELS: dict[str, str] = {
     'empty_scan': '未读到来源',
     'unknown': '结果待核',
     'retry': '等待重试',
+    'retry_overdue': '重试逾期',
     'failed': '失败',
     'blocked': '阻塞',
 }
@@ -37,10 +38,25 @@ STAGES = {
     'apply': '费用提交', 'review': '训练同步', 'publish': '训练发布',
     'model': '模型分析', 'limit': '尝试次数已用尽', 'interrupted': '运行中断',
 }
+FAULTS = {
+    'timeout': '超时', 'connection': '连接中断', 'permission': '权限或登录异常',
+    'validation': '校验未通过', 'approval': '核准已变化',
+}
+
+
+def safe_reason(value):
+    """Limit both incident markers and human output to fixed codes."""
+    if not isinstance(value, str):
+        return None
+    stage, dot, fault = value.partition('.')
+    return value if stage in STAGES and (not dot or fault in FAULTS) else None
+
+
 GUIDANCE = {
     'running': '正在处理，请等待回执',
     'overdue': '本期无启动记录，请检查定时入口',
     'retry': '模型连接暂时异常，请等待自动重试',
+    'retry_overdue': '未见重试回执，请检查定时入口',
     'partial': '部分来源未读取，结果可能遗漏，请核对来源',
     'empty_scan': '无法确认是否有新增，请检查来源和读取权限',
     'unknown': '缺少完整回执，请核对实际结果，勿重复提交',
@@ -93,8 +109,8 @@ def _format_cell(key: str, row: Mapping[str, object]) -> str:
         status = cleaned.lower()
         label = STATUS_LABELS.get(status, cleaned)
         if status in GUIDANCE:
-            stage = STAGES.get(str(row.get('error')), '')
-            return ' · '.join(filter(None, (label, stage, GUIDANCE[status])))
+            stage, _, fault = (safe_reason(row.get('error')) or '').partition('.')
+            return ' · '.join(filter(None, (label, STAGES.get(stage), FAULTS.get(fault), GUIDANCE[status])))
         return label
     return cleaned
 

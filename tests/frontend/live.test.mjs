@@ -530,3 +530,54 @@ test('remaining quota separates weekly and five-hour windows from missing or sta
   assert.equal(remainingWindow({...quota,reason:'stale'}, 300), null);
   assert.equal(remainingWindow(null, 300), null);
 });
+
+test('live checks local automation on open, coalesces checks and clears a resolved issue', async t => {
+  const p = livePage(t);
+  let checks = 0;
+  p.api.automationHealth = async () => ++checks === 1 ? ['本机日任务已逾期，未见本期执行记录'] : [];
+  const opened = p.begin();
+  await flush();
+  await p.reply();
+  await opened;
+  const warning = p.get('lv-automation');
+  assert.equal(warning.hidden, false);
+  assert.match(warning.textContent, /日任务已逾期/);
+  assert.equal(p.get('lv-notice').hidden, true);
+  p.tick();
+  await p.reply();
+  assert.equal(checks, 1);
+  p.get('lv-refresh').click();
+  await p.reply();
+  assert.equal(checks, 2);
+  assert.equal(warning.hidden, true);
+  assert.equal(warning.textContent, '');
+  p.advance(60000);
+  p.tick();
+  await p.reply();
+  assert.equal(checks, 3);
+});
+
+test('local automation cannot stall main refresh or restore a stale notice after abort', async t => {
+  const p = livePage(t);
+  let complete;
+  p.api.automationHealth = () => new Promise(resolve => { complete = resolve; });
+  const opened = p.begin();
+  await flush();
+  await p.reply();
+  await opened;
+  assert.deepEqual(p.delays(), [15000]);
+  p.visibility('hidden');
+  complete(['过期提示']);
+  await flush();
+  assert.equal(p.get('lv-automation').textContent, '');
+  p.api.automationHealth = async () => { throw new Error('private error'); };
+  p.visibility('visible');
+  await p.reply();
+  assert.equal(p.get('lv-automation').textContent, '本机自动化状态暂时不可用');
+  assert.equal(p.get('lv-notice').hidden, true);
+  p.tick();
+  p.calls.at(-1).reject(new APIError('已过期', 401));
+  await flush();
+  assert.equal(p.get('lv-automation').hidden, true);
+  assert.equal(p.get('lv-notice').hidden, false);
+});

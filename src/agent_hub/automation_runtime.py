@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 from functools import wraps
 from pathlib import Path
+from urllib.error import URLError
 
 from .automation_cli import PATH, TrustedCLI
 from .client import Client
@@ -131,6 +132,12 @@ class ReaderUnavailable(PermissionError):
     pass
 
 
+def transient_transport(exc):
+    if isinstance(exc, URLError):
+        exc = exc.reason
+    return isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError))
+
+
 def _session(method):
     @wraps(method)
     def run(self, *args, **kwargs):
@@ -249,12 +256,18 @@ class Runtime:
             raise PermissionError('unconfirmed subscription headroom')
 
     @_session
-    def _model(self, prompt, data):
+    def _model(self, prompt, data, *, retry_primary=None):
         try:
             self.quota('codex')
             return self._codex(prompt, data)
         except CodexExhausted:
             return self._gemini(prompt, data)
+        except (TimeoutError, subprocess.TimeoutExpired, ConnectionError, URLError) as exc:
+            # Never catch the fallback's failure here. A retry revalidates
+            # consent and quota, without repeating either business command.
+            if retry_primary is None or not transient_transport(exc) or not retry_primary():
+                raise
+            return self._model(prompt, data)
 
     def _gemini(self, prompt, data):
         self.quota('gemini')
@@ -317,7 +330,7 @@ class Runtime:
             raise ValueError('incomplete analysis')
         return messages[-1]
 
-    def review_answers(self, pending):
+    def review_answers(self, pending, *, retry_primary=None):
         if not pending:
             return []
         # Withhold stable local keys from the model. Restore only after bijective validation.
@@ -331,7 +344,7 @@ class Runtime:
         if len(data) > 30000:
             raise ValueError('review budget exceeded')
         prompt = self.policy.read_text(encoding='utf-8')
-        raw = self._model(prompt, data)
+        raw = self._model(prompt, data, retry_primary=retry_primary)
         answers = validate_batch(labelled, json.loads(raw, object_pairs_hook=unique))
         return validate_batch(pending, [dict(row, key=keys[row['key']]) for row in answers])
 
@@ -342,7 +355,7 @@ class Runtime:
                                                 refund=False, reason='测试重复扣费')])])
 
     @_session
-    def reconcile(self, guard, stage=lambda name: None):
+    def reconcile(self, guard, stage=lambda name: None, *, retry_primary=None):
         cmd = ['/usr/bin/python3', '-IB', str(self.service)]
         stage('approval')
         guard()
@@ -351,7 +364,7 @@ class Runtime:
         pending = review_cases(batch)
         guard()
         stage('daily_model')
-        answers = self.review_answers(pending)
+        answers = self.review_answers(pending, retry_primary=retry_primary)
         payload = json.dumps(answers, ensure_ascii=False, allow_nan=False)
         if len(payload.encode()) > 65536:
             raise ValueError('review output too large')

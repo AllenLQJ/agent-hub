@@ -10,8 +10,8 @@ import stat
 import sys
 import warnings
 
-REQUIRED = {'automation.py', 'automation_runtime.py', 'automation_view.py'}
-OPTIONAL = {'automation_alerts.py', 'automation_health.py'}
+ORIGINAL = {'automation.py', 'automation_runtime.py', 'automation_view.py'}
+REQUIRED = ORIGINAL | {'automation_alerts.py', 'automation_health.py'}
 FIXED = {'__init__.py', 'local_reader.py', 'automation_cli.py', 'calendar_rules.py',
          'review_batch.py', 'client.py', 'processes.py'}
 LABEL = 'local.agent-hub.ledger-reader'
@@ -72,10 +72,9 @@ def inventory(base):
         entries[str(folder.relative_to(package))] = (directory(folder), None)
         for path in folder.iterdir():
             key = str(path.relative_to(package))
-            require(not path.name.lower().startswith('dashboard'), '发布包包含看板')
             if stat.S_ISDIR(path.lstat().st_mode):
                 require(re.fullmatch(r'[a-zA-Z_]\w*', path.name, re.ASCII)
-                        and path.name.lower() not in {'docs', '__pycache__', 'config', 'state'})
+                        and path.name.lower() not in {'docs', '__pycache__', 'config', 'state', 'dashboard_static'})
                 pending.append(path)
             else:
                 require(re.fullmatch(r'[a-zA-Z_]\w*\.py', path.name, re.ASCII),
@@ -142,15 +141,13 @@ def check(args):
     for a, b in ((old, new), (old, src), (new, src)):
         require(not a.is_relative_to(b) and not b.is_relative_to(a))
     expected = inventory(old)
-    require(FIXED | REQUIRED <= expected.keys(), '已安装包缺少核心模块')
+    require(FIXED | ORIGINAL <= expected.keys(), '已安装包缺少核心模块')
     source = src / 'agent_hub'
     directory(source)
     names = os.listdir(source)
     candidate = inventory(new)
-    for name in sorted(REQUIRED | OPTIONAL):
-        if name not in names:
-            require(name in OPTIONAL and name not in expected, '审核源缺少必需或已安装模块')
-            continue
+    for name in sorted(REQUIRED):
+        require(name in names, '审核源缺少本次发布的必需模块')
         _, data = regular(source / name)
         require(data, '审核模块为空')
         if name not in expected:
@@ -160,7 +157,7 @@ def check(args):
         expected[name] = (expected[name][0], data)
     require(candidate.keys() == expected.keys(), '候选清单有遗漏或额外文件')
     for key, entry in expected.items():
-        require(candidate[key] == entry, '审核模块内容或权限不符' if key in REQUIRED | OPTIONAL
+        require(candidate[key] == entry, '审核模块内容或权限不符' if key in REQUIRED
                 else '原有组件内容或权限发生变化')
     return check_reader(home, expected['local_reader.py'][1])
 

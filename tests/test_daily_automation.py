@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from test_automation_cli import Installation
 
@@ -131,16 +131,63 @@ class DailyTest(unittest.TestCase):
 
     def test_prepare_timeout_cross_midnight(self):
         self.rt._run.side_effect = TimeoutError()
-        self.assertEqual(self.tick()['status'], 'unknown')
+        result = self.tick()
+        self.assertEqual(result['status'], 'unknown')
+        self.assertEqual(result['error'], 'prepare.timeout')
+        self.assertEqual(json.loads((self.root / 'daily-review.state').read_text())['status'], 'failed')
         self.assertEqual(self.tick(DUE+timedelta(hours=7))['status'], 'unknown')
         self.rt._run.assert_called_once()
 
-    def test_model_timeout_after_prepare(self):
+    @patch('agent_hub.automation.time.sleep')
+    def test_model_timeout_after_prepare(self, sleep):
         self.rt._run.return_value = packet(CASE)
         self.rt._codex.side_effect = TimeoutError()
         self.assertEqual(self.tick()['status'], 'unknown')
         self.assertEqual(self.tick(DUE+timedelta(hours=1))['status'], 'unknown')
         self.rt._run.assert_called_once()
+        self.assertEqual(self.rt._codex.call_count, 2)
+        sleep.assert_called_once()
+
+    @patch('agent_hub.automation.time.sleep')
+    def test_retry_only_primary_analysis_within_same_batch(self, sleep):
+        self.center.notify = Mock()
+        self.rt._run.side_effect = [packet(CASE), receipt(1)]
+        self.rt._codex.side_effect = [TimeoutError(), json.dumps([ANSWER])]
+        result = self.tick()
+        self.assertEqual((result['status'], result['attempts']), ('done', 2))
+        self.assertEqual(self.tick(DUE + timedelta(hours=1))['status'], 'done')
+        self.assertEqual([call.args[0][-1] for call in self.rt._run.call_args_list], ['--prepare', '--apply'])
+        self.assertEqual(self.rt._codex.call_args_list[0], self.rt._codex.call_args_list[1])
+        self.assertEqual(self.rt.quota.call_count, 2)
+        sleep.assert_called_once()
+        self.center.notify.assert_not_called()
+
+    @patch('agent_hub.automation.time.sleep')
+    def test_daily_retry_checks_revocation_and_budget(self, sleep):
+        self.rt._run.return_value = packet(CASE)
+        self.rt._codex.side_effect = TimeoutError()
+        sleep.side_effect = lambda _delay: self.center.pin.unlink()
+        self.assertEqual(self.tick()['status'], 'unknown')
+        self.rt._codex.assert_called_once()
+        self.rt._run.assert_called_once()
+        sleep.assert_called_once()
+
+    def test_no_retry_of_failed_fallback_or_single_attempt(self):
+        from agent_hub.automation_runtime import CodexExhausted
+        self.rt._run.return_value = packet(CASE)
+        self.rt._codex.side_effect = CodexExhausted()
+        self.rt._gemini = Mock(side_effect=TimeoutError())
+        self.assertEqual(self.tick()['status'], 'unknown')
+        self.rt._gemini.assert_called_once()
+        self.rt._codex.assert_called_once()
+        self.write(max_attempts=1)
+        self.center.approve(self.center.fingerprint([dict(DAILY, max_attempts=1)]), DUE)
+        self.rt._codex.reset_mock()
+        self.rt._codex.side_effect = TimeoutError()
+        row = self.tick(DUE+timedelta(days=1))
+        self.assertEqual((row['status'], row['attempts']), ('unknown', 1))
+        self.rt._codex.assert_called_once()
+        self.assertEqual(self.rt._run.call_count, 2)
 
     def test_revoked_after_prepare(self):
         def revoke(*args):

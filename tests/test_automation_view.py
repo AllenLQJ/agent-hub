@@ -50,6 +50,7 @@ class AutomationViewTests(unittest.TestCase):
             'empty_scan': '未读到来源',
             'unknown': '结果待核',
             'retry': '等待重试',
+            'retry_overdue': '重试逾期',
             'failed': '失败',
             'blocked': '阻塞',
         }

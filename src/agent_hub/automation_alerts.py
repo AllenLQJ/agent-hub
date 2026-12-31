@@ -4,6 +4,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from .automation_health import read_receipt
+
 
 def notify_mac():
     subprocess.run(['/usr/bin/osascript', '-e',
@@ -15,7 +17,7 @@ def notify_mac():
 def observe(path, stamp, status, reason, notify):
     """Called under the tick lock. Reserve delivery before attempting it, even on failure."""
     try:
-        previous = json.loads(path.read_text()) if path.exists() else {}
+        previous = read_receipt(path, missing_ok=True) or {}
         if status in ('done', 'empty') or (status == 'retry' and previous.get('status') == 'blocked'):
             if previous:
                 path.unlink()

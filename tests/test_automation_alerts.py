@@ -92,6 +92,24 @@ class IncidentTest(unittest.TestCase):
         self.rt.fetch.assert_not_called()
         self.assertEqual(self.center().rows(SUNDAY, tick=True)[0]['status'], 'retry')
         self.notify.assert_not_called()
+        late = SUNDAY + timedelta(minutes=30)
+        self.assertEqual(self.center().rows(late)[0]['status'], 'retry_overdue')
+        self.notify.assert_not_called()
+        self.rt.analyze.assert_called_once()
+
+    def test_empty_or_redirected_receipt_does_not_allow_replay(self):
+        receipt = self.root / 'weekly-training.state'
+        receipt.write_text('{}')
+        receipt.chmod(0o600)
+        with self.assertRaises(ValueError):
+            self.center().rows(SUNDAY, tick=True)
+        self.assertEqual(self.center().rows(SUNDAY)[0]['status'], 'blocked')
+        receipt.unlink()
+        receipt.symlink_to(self.center().pin)
+        self.assertEqual(self.center().rows(SUNDAY)[0]['status'], 'blocked')
+        self.rt.fetch.assert_not_called()
+        self.assertEqual(self.pin, self.center().pin.read_bytes())
+        self.notify.assert_called_once()
 
     def test_scan_persistence_is_measured_in_slots(self):
         for _ in range(17):

@@ -14,9 +14,9 @@ from pathlib import Path
 
 from .automation_alerts import notify_mac, observe
 from .automation_cli import POLICY, ApprovalChanged, SignatureRejected, IncompatibleCLI, VersionRollback, InvalidWatermark
-from .automation_health import current_status, slot
-from .automation_runtime import REPLAYED, SAMPLE, ReaderUnavailable, Runtime, unique, validate
-from .automation_view import STAGES, render_status
+from .automation_health import current_status, read_receipt as read, slot
+from .automation_runtime import REPLAYED, SAMPLE, ReaderUnavailable, Runtime, transient_transport, unique, validate
+from .automation_view import STAGES, render_status, safe_reason
 
 UTC = timezone.utc
 KEYS = {'id', 'provider', 'recipe', 'enabled', 'weekday', 'at', 'zone', 'max_attempts', 'billing'}
@@ -73,10 +73,6 @@ def atomic(path, obj):
     os.replace(f.name, path)
 
 
-def read(path):
-    return json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique)
-
-
 def block_reason(exc):
     if isinstance(exc, ReaderUnavailable):
         return 'reader'
@@ -89,6 +85,20 @@ def block_reason(exc):
 
 def cli_names(jobs):
     return ['codex', 'agy'] if any(j['provider'] == 'codex' for j in jobs) else ['agy']
+
+
+def failure_reason(phase, exc):
+    if isinstance(exc, ApprovalChanged):
+        return phase + '.approval'
+    if isinstance(exc, PermissionError):
+        return phase + '.permission'
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return phase + '.timeout'
+    if transient_transport(exc):
+        return phase + '.connection'
+    if isinstance(exc, (ValueError, UnicodeError)):
+        return phase + '.validation'
+    return phase
 
 
 class Center:
@@ -164,11 +174,26 @@ class Center:
             nonlocal phase
             phase = name
 
+        def retry_primary():
+            # The prepared batch lives only in memory. Never restart prepare
+            # to recover from a timeout and never reuse it for a later slot.
+            if state['attempts'] >= job['max_attempts']:
+                return False
+            time.sleep(2)
+            self.authorized(jobs)
+            retry = now + timedelta(seconds=time.monotonic() - started)
+            if slot(job, retry).timestamp() != state['slot']:
+                return False
+            state.update(attempts=state['attempts'] + 1, last_run=retry.isoformat(),
+                         retry_at=retry.timestamp() + 1800)
+            self.record(path, state)
+            return True
+
         try:
             self.authorized(jobs)
             if self.daily:
                 phase = 'prepare'
-                counts = self.runtime.reconcile(lambda: self.authorized(jobs), stage)
+                counts = self.runtime.reconcile(lambda: self.authorized(jobs), stage, retry_primary=retry_primary)
                 state.update(status='done', retry_at=0, counts=counts)
             else:
                 training = job['recipe'] == 'training'
@@ -197,15 +222,11 @@ class Center:
             if phase == 'approval' or (phase == 'model' and isinstance(exc, ApprovalChanged)):
                 self.record(path, previous)
                 raise
-            if phase == 'model':
-                transient = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError))
-                state.update(status='failed', retry_at=0, error='model')
-                if transient and attempts + 1 < job['max_attempts']:
-                    failed_at = now.timestamp() + (time.monotonic() - started)
-                    state.update(status='retry', error='model_timeout',
-                                 retry_at=failed_at + 900 * (attempts + 1))
-            else:
-                state.update(status='unknown', retry_at=0, error=phase)
+            state.update(status='failed', retry_at=0, error=failure_reason(phase, exc))
+            if phase == 'model' and transient_transport(exc) and attempts + 1 < job['max_attempts']:
+                failed_at = now.timestamp() + (time.monotonic() - started)
+                state.update(status='retry', error='model_timeout',
+                             retry_at=failed_at + 900 * (attempts + 1))
         self.record(path, state)
 
     def _schedule(self):
@@ -230,7 +251,7 @@ class Center:
         elif status == 'unknown' and state.get('status') in ('running', 'retry'):
             if state['slot'] < stamp:
                 state = dict(slot=stamp, attempts=0)
-            state.update(status='unknown', retry_at=0, error='interrupted')
+            state.update(status='failed', retry_at=0, error='interrupted')
             self.record(path, state)
         return state
 
@@ -247,7 +268,7 @@ class Center:
             row['counts'] = {key: state['counts'][key]
                              for key in ('reviewed', 'confirm', 'notified', 'partial', 'empty_scan')
                              if type(state['counts'].get(key)) is int}
-        if status in ('running', 'retry'):
+        if status in ('running', 'retry', 'retry_overdue'):
             following = datetime.fromtimestamp(state['retry_at'], current.tzinfo)
         elif status in ('waiting', 'overdue', 'blocked'):
             following = current
@@ -292,7 +313,12 @@ class Center:
             state = {}
             reason = 'state'
             try:
-                state = read(path) if path.exists() else {}
+                state = read(path, missing_ok=True)
+                if state is None:
+                    state = {}
+                elif not state:
+                    # An empty receipt could conceal a completed submission.
+                    raise ValueError('invalid empty state')
                 status = current_status(job, state, activation, now)
                 reason = None
                 if problem and status in ('waiting', 'overdue', 'retry'):
@@ -303,11 +329,13 @@ class Center:
                 if (state.get('slot') != stamp or not due) and status not in ('running', 'unknown'):
                     state = {}
                 reason = state.get('error')
-                if not tick and status in ('waiting', 'overdue', 'retry') and marker.exists():
-                    incident = read(marker)
+                if not tick and status in ('waiting', 'overdue', 'retry'):
+                    incident = read(marker, missing_ok=True) or {}
                     if incident.get('slot') == stamp and incident.get('status') == 'blocked':
                         status, reason = 'blocked', incident.get('reason')
-                reason = reason if reason in STAGES else None
+                    elif status == 'retry' and now.timestamp() >= state['retry_at'] + 600:
+                        status = 'retry_overdue'
+                reason = safe_reason(reason)
                 row = self._row(job, current, state, status, reason)
             except Exception as exc:
                 failure = failure or exc
@@ -365,7 +393,7 @@ def main():
                 return 2
             if any(row['status'] == 'blocked' for row in rows):
                 return 2
-            return int(any(row['status'] in ('retry', 'failed', 'unknown', 'overdue', 'partial', 'empty_scan')
+            return int(any(row['status'] in ('retry', 'retry_overdue', 'failed', 'unknown', 'overdue', 'partial', 'empty_scan')
                            for row in rows))
         jobs = read_jobs(manifest, daily=args.daily)
         if args.action == 'inspect':

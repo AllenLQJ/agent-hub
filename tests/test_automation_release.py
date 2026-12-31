@@ -124,11 +124,25 @@ class ReleaseTest(unittest.TestCase):
         shutil.copytree(self.src, self.new)
         self.check()
 
-    def test_optional_and_extra(self):
+    def test_existing_dashboard_dependencies_are_immutable(self):
+        for package in (self.old, self.new):
+            (package / 'dashboard.py').write_text('# shipped dependency')
+            (package / 'dashboard_http.py').write_text('# installed dependency')
+        self.check(True)
+        (self.new / 'dashboard.py').write_text('# different')
+        self.check()
+        (self.new / 'dashboard.py').unlink()
+        self.check()
+
+    def test_missing_source_and_extra(self):
         for name in UPDATES[3:]:
+            data = (self.src / name).read_bytes()
             (self.src / name).unlink()
             self.check()
             (self.new / name).unlink()
+            self.check()
+            (self.src / name).write_bytes(data)
+            (self.new / name).write_bytes(data)
             self.check(True)
         for name in ('dashboard.py', 'extra.py', 'jobs.md', 'x.pyc', '.git', 'state.json'):
             path = self.new / name

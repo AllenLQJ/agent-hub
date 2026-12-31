@@ -398,6 +398,38 @@ export function start({api = createAPI(), win = window} = {}) {
     } catch { /* storage disabled */ }
   }
   let timer, pending, ready = false, expired = false, lastUpdate = -Infinity;
+  let healthRequest, lastHealth = -Infinity;
+
+  // A passive check on the existing refresh cycle. A dead scheduler cannot
+  // report its own missed run. Never wait for it to render controller tasks.
+  function showHealth(message) {
+    const node = $('lv-automation');
+    if (node.textContent === message) return;
+    node.textContent = message;
+    node.hidden = !message;
+    if (snapshot) drawList();
+  }
+  async function checkHealth() {
+    if (!api.automationHealth || healthRequest || win.performance.now() - lastHealth < 60000) return;
+    const request = new AbortController();
+    healthRequest = request;
+    lastHealth = win.performance.now();
+    try {
+      const notices = await api.automationHealth(request.signal);
+      if (!request.signal.aborted) showHealth(notices.join(' · '));
+    } catch (error) {
+      if (!request.signal.aborted) {
+        showHealth([401, 403, 404].includes(error.status) ? '' : '本机自动化状态暂时不可用');
+      }
+    } finally {
+      if (healthRequest === request) healthRequest = null;
+    }
+  }
+  function resetHealth() {
+    healthRequest?.abort();
+    healthRequest = null;
+    lastHealth = -Infinity;
+  }
   if (!['1', '2', '6', '24'].includes(state.hours)) state.hours = '2';
   $('lv-hours').value = state.hours;
   const models = new Map();
@@ -527,6 +559,7 @@ export function start({api = createAPI(), win = window} = {}) {
     ui.span = Math.max(600, ...running.map(c => Math.ceil((c.elapsed || 0)/300) * 300));
     const idle = !running.length && !queued.length && !attention.length;
     const fixed = (compact ? 215 : 200) + ($('lv-resources').offsetHeight || 168)
+      + ($('lv-automation').offsetHeight || 0)
       + (idle ? 125 : 0) + (running.length ? 35 : 0) + (queued.length ? 35 : 0);
     const remaining = (win.innerHeight || 760) - fixed - (compact ? 70 : 51) * running.length
       - 40 * queued.length - (attention.length === 1 && !compact ? 44 : attention.length ? 35 + 52 * attention.length : 0);
@@ -636,6 +669,7 @@ export function start({api = createAPI(), win = window} = {}) {
   }
   function pause() {
     win.clearTimeout(timer);
+    resetHealth();
     pending?.abort();
     $('lv-refresh').setAttribute('aria-busy', 'false');
     pending = null;
@@ -653,8 +687,11 @@ export function start({api = createAPI(), win = window} = {}) {
       delay = data.running.length || data.queued.length ? POLL_MS : POLL_IDLE_MS;
       $('lv-notice').hidden = true;
       render(data, delay);
+      void checkHealth();
     } catch (error) {
       if (request.signal.aborted) return;
+      resetHealth();
+      showHealth('');
       if ($('lv-main').inert) {
         $('lv-main').replaceChildren();
         $('lv-main').style.minHeight = '';
@@ -681,7 +718,7 @@ export function start({api = createAPI(), win = window} = {}) {
   win.addEventListener('resize', () => {
     if (snapshot && listKey) drawList();
   });
-  $('lv-refresh').addEventListener('click', tick);
+  $('lv-refresh').addEventListener('click', () => { resetHealth(); tick(); });
   let capacityMotion;
   $('lv-capacity-btn').addEventListener('click', () => {
     const panel = $('lv-capacity');
