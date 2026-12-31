@@ -28,10 +28,11 @@ class Installation:
         self.bin = home / '.local/bin'
         self.versions = {'codex': 'codex-cli 0.180.0', 'agy': '1.6.6'}
         self.help = {
-            'codex': '--ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check '
-                     '--no-subagents --no-read-memories --sandbox read-only --disable --config --json',
-            'agy': 'Usage of agy:\n--sandbox --no-server --disable-slash-commands --settings '
-                   '--model --output-format --print --input-format stream-json',
+            'codex': '  --ephemeral\n  --ignore-user-config\n  --ignore-rules\n  --skip-git-repo-check\n'
+                     '  --no-subagents\n  --no-read-memories\n  -s, --sandbox read-only\n'
+                     '  --disable <FEATURE>\n  -c, --config <key=value>\n  --json\n',
+            'agy': 'Usage of agy:\n  --sandbox\n  --no-server\n  --disable-slash-commands\n'
+                   '  --settings\n  --model\n  --output-format stream-json\n  --print\n  --input-format stream-json\n',
         }
         self.flags = b'CodeDirectory v=20500 size=123 flags=0x10000(runtime) hashes=42\n'
         self.rights = b''
@@ -47,12 +48,18 @@ class Installation:
         cwd = Path(kw['cwd'])
         assert kw['env'] == {'HOME': str(cwd), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'TMPDIR': str(cwd)}
         assert not list(cwd.iterdir())
-        path = Path(argv[-1] if argv[0] == '/usr/bin/codesign' else argv[0])
+        path = Path(argv[-1] if argv[0] in ('/usr/bin/codesign', '/bin/cp') else argv[0])
         assert path.name in self.versions and path.parent not in (cwd, self.bin)
         assert path.parent.stat().st_mode & 0o077 == 0
         name = path.name
         out = err = b''
-        if argv[0] == '/usr/bin/codesign':
+        if argv[0] == '/bin/cp':
+            assert argv[1] == '-cP' and len(argv) == 4 and not path.exists()
+            source = Path(argv[2])
+            assert source.is_relative_to(self.home) and source.name == path.name
+            path.write_bytes(source.read_bytes())
+            path.chmod(0o700)
+        elif argv[0] == '/usr/bin/codesign':
             if argv[1] == '--verify':
                 identifier, team = ('codex', '2DC432GLL2') if name == 'codex' else ('cli', 'EQHXZ8M8AV')
                 assert argv[1:-1] == ['--verify', '--strict', '--all-architectures',
@@ -166,10 +173,23 @@ class TrustTest(Fixture):
             with self.assertRaises(cli.SignatureRejected):
                 self.rt._run([str(self.codex), 'exec'])
             popen.assert_not_called()
-        self.assertEqual(self.install.run.call_count, 1)
-        self.install.run.side_effect = subprocess.TimeoutExpired('private', 10)
+        self.assertEqual([call.args[0][0] for call in self.install.run.call_args_list],
+                         ['/bin/cp', '/usr/bin/codesign'])
+
+        def timeout(argv, **kw):
+            if argv[0] == '/usr/bin/codesign':
+                raise subprocess.TimeoutExpired('private', 10)
+            return self.install.respond(argv, **kw)
+        self.install.run.side_effect = timeout
         with self.assertRaises(cli.SignatureRejected):
             self.rt._codex('p', 'd')
+
+    def test_clone_failure_cannot_use_installed_executable(self):
+        self.install.run.side_effect = subprocess.TimeoutExpired('/bin/cp', 10)
+        with self.assertRaises(cli.ApprovalChanged):
+            self.rt._run([str(self.agy), '--version'])
+        self.assertEqual(self.install.run.call_count, 1)
+        self.assertFalse(self.install.verified)
 
     def test_swapped_after_signing(self):
         def swap(argv, **kwargs):
@@ -180,7 +200,7 @@ class TrustTest(Fixture):
         self.install.run.side_effect = swap
         with self.assertRaises(cli.ApprovalChanged):
             self.rt._codex('p', 'd')
-        self.assertEqual(self.install.run.call_count, 2)
+        self.assertEqual(self.install.run.call_count, 3)
 
     def test_fallback_verifies_before_input(self):
         self.rt.quota = Mock()
@@ -213,6 +233,10 @@ class TrustTest(Fixture):
             with self.assertRaises(cli.IncompatibleCLI):
                 self.rt.cli.verify([name])
             self.install.help[name] = old
+        self.install.help['codex'] = self.install.help['codex'].replace(
+            '--no-read-memories', 'Removed option --no-read-memories')
+        with self.assertRaises(cli.IncompatibleCLI):
+            self.rt.cli.verify(['codex'])
         for version in ['1.6.6-beta', '1.6', 'agy 1.6.6', '1.6.5']:
             self.install.versions['agy'] = version
             with self.assertRaises(cli.ApprovalChanged):
@@ -235,6 +259,12 @@ class TrustTest(Fixture):
         for name in ('codex', 'agy'):
             with self.assertRaises(cli.VersionRollback):
                 self.rt.cli.verify([name])
+
+    def test_protocol_must_still_support_both_stream_directions(self):
+        self.install.help['agy'] = self.install.help['agy'].replace(
+            '--input-format stream-json', '--input-format text')
+        with self.assertRaises(cli.IncompatibleCLI):
+            self.rt.cli.verify(['agy'])
 
     def test_shared_floor_and_damage(self):
         self.install.versions['agy'] = '1.6.10'
@@ -290,6 +320,37 @@ class DispatchTest(Fixture):
         self.rt.publish.assert_called_once()
         self.assertEqual(self.pin, self.center.pin.read_bytes())
 
+    def test_full_manifest_shares_one_pair_of_clients_per_tick(self):
+        from datetime import datetime
+
+        from agent_hub.automation import main
+        from test_automation import ANSWER
+
+        jobs = [dict(self.job, id=f'demo-{n}', recipe='demo',
+                     provider='codex' if n % 2 else 'gemini') for n in range(32)]
+        manifest = self.home / 'kb/生活与健康/健身训练/自动化中心.md'
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('```json\n' + json.dumps(jobs) + '\n```\n')
+        center = Center(self.center.root, manifest, self.rt)
+        center.approve(center.fingerprint(jobs), self.now)
+        pin = center.pin.read_bytes()
+        self.install.versions.update(agy='1.6.7', codex='codex-cli 0.181.0')
+        self.install.run.reset_mock()
+        with (patch('sys.argv', ['automation', 'tick']), patch.object(Path, 'home', return_value=self.home),
+              patch('agent_hub.automation.datetime', wraps=datetime) as clock,
+              patch.object(Runtime, 'analyze', return_value=ANSWER) as analyze,
+              patch('sys.stdout', new_callable=io.StringIO), patch('os.umask')):
+            clock.now.return_value = self.now
+            self.assertEqual(main(), 0)
+            self.assertEqual(analyze.call_count, len(jobs))
+            checks = [c.args[0] for c in self.install.run.call_args_list if c.args[0][1] == '--verify']
+            self.assertCountEqual([Path(args[-1]).name for args in checks], ['agy', 'codex'])
+            self.install.run.reset_mock()
+            self.assertEqual(main(), 0)
+            self.install.run.assert_not_called()
+            self.assertEqual(analyze.call_count, len(jobs))
+        self.assertEqual(center.pin.read_bytes(), pin)
+
     def test_bad_signature_or_protocol_before_input(self):
         old = self.water.read_bytes()
         native(self.agy, b'wrong publisher')
@@ -325,18 +386,23 @@ class DispatchTest(Fixture):
         self.rt.publish.assert_not_called()
         self.assertEqual(read(self.center.root / 'weekly-training.state')['attempts'], 0)
 
-    def test_old_consent_and_manifest_bytes(self):
+    def test_only_executable_configuration_is_bound(self):
+        self.manifest.write_bytes(self.manifest.read_bytes() + b'Updated notes.\n')
+        self.assertEqual(self.center.authorized([self.job]), read(self.center.pin)['since'])
+        self.manifest.write_bytes(self.manifest.read_bytes().replace(b'21:00', b'20:00'))
+        with self.assertRaises(cli.ApprovalChanged):
+            self.center.authorized([self.job])
+        self.assertEqual(self.pin, self.center.pin.read_bytes())
+
+    def test_reject_legacy_consent_before_any_probe(self):
         old = self.water.read_bytes()
         self.install.versions['agy'] = '1.6.7'
-        self.manifest.write_bytes(self.manifest.read_bytes() + b'\n')
-        with self.assertRaises(cli.ApprovalChanged):
-            self.tick()
-        self.assertEqual(self.pin, self.center.pin.read_bytes())
-        self.manifest.write_bytes(self.manifest.read_bytes()[:-1])
         legacy = self.pin.replace(self.digest.encode(), b'0'*64)
         self.center.pin.write_bytes(legacy)
+        self.install.run.reset_mock()
         with self.assertRaises(cli.ApprovalChanged):
             self.tick()
+        self.install.run.assert_not_called()
         self.rt.fetch.assert_not_called()
         self.assertEqual(self.water.read_bytes(), old)
         self.assertEqual(self.center.pin.read_bytes(), legacy)
@@ -365,6 +431,14 @@ class DispatchTest(Fixture):
             self.tick()
         self.assertFalse(self.water.exists())
         self.rt.fetch.assert_not_called()
+
+    def test_missing_watermark_between_authorization_and_cli_launch(self):
+        with self.rt.cli.session():
+            self.center.authorized([self.job])
+            self.water.unlink()
+            with self.assertRaises(cli.InvalidWatermark):
+                self.rt.cli.verify(['codex'])
+            self.assertFalse(self.water.exists())
 
     def test_source_update_stops_publication(self):
         def update(*args):

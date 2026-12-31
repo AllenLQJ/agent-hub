@@ -3,7 +3,6 @@ import hashlib
 import os
 import plistlib
 import re
-import shutil
 import stat
 import subprocess
 import tempfile
@@ -14,9 +13,9 @@ PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
 POLICY = {'codex': ('codex', '2DC432GLL2', '0.180.0'), 'agy': ('cli', 'EQHXZ8M8AV', '1.6.6')}
 OPTIONS = {
     'codex': '--ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check '
-             '--no-subagents --no-read-memories --sandbox read-only --disable --config --json',
+             '--no-subagents --no-read-memories --sandbox --disable --config --json',
     'agy': '--sandbox --no-server --disable-slash-commands --settings --model '
-           '--output-format --print --input-format stream-json',
+           '--output-format --print --input-format',
 }
 ENTITLEMENTS = {'com.apple.security.cs.allow-jit', 'com.apple.security.cs.allow-unsigned-executable-memory'}
 VERSION = r'(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}'
@@ -102,7 +101,7 @@ def _source(home, name):
 def _isolated(argv):
     with tempfile.TemporaryDirectory() as cwd:
         return subprocess.run(argv, cwd=cwd, env={'HOME': cwd, 'TMPDIR': cwd, 'PATH': PATH},
-                              stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=True)
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=True)
 
 
 def _signature(name, path):
@@ -151,8 +150,14 @@ def _compatible(name, path, guard):
             help_text = _isolated([str(path), '--help']).stderr.decode()
             if help_text.splitlines()[:1] != ['Usage of agy:']:
                 raise IncompatibleCLI()
-        if any(not re.search(r'(?<![\w.-])' + token + r'(?![\w.-])', help_text)
-               for token in OPTIONS[name].split()):
+        # Match declared long options, not mentions in warnings or prose.
+        parts = re.split(r'(?m)^[ \t]*(?:-\w,[ \t]+)?(--[\w-]+)(?=[ \t=]|$)', help_text)
+        declared = dict(zip(parts[1::2], parts[2::2]))
+        values = ({'--sandbox': 'read-only'} if name == 'codex' else
+                  {'--input-format': 'stream-json', '--output-format': 'stream-json'})
+        if (not set(OPTIONS[name].split()).issubset(declared)
+                or any(not re.search(r'(?<![\w.-])' + value + r'(?![\w.-])', declared[key])
+                       for key, value in values.items())):
             raise IncompatibleCLI()
         return version
     except ApprovalChanged:
@@ -168,6 +173,7 @@ class TrustedCLI:
         self.stack = None
         self.directory = None
         self.snapshots = {}
+        self.require_watermark = False
 
     @contextmanager
     def session(self):
@@ -182,6 +188,7 @@ class TrustedCLI:
                 self.stack = None
                 self.snapshots.clear()
                 self.directory = None
+                self.require_watermark = False
 
     def _check(self, name, source, identity):
         _identity(self.directory, stat.S_ISDIR, private=True)
@@ -198,14 +205,22 @@ class TrustedCLI:
         if self.directory is None:
             self.directory = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         path = self.directory / name
-        # Copy bytes only. Do not carry ACLs, links or executable metadata across.
-        with os.fdopen(os.open(source[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as src:
-            info = os.fstat(src.fileno())
-            if (info.st_dev, info.st_ino) != source[2][:2]:
-                raise ApprovalChanged()
-            with path.open('xb') as out:
-                shutil.copyfileobj(src, out, 1024 * 1024)
-                os.fchmod(out.fileno(), 0o500)
+        if path.is_symlink() or path.exists():
+            raise ApprovalChanged('snapshot destination occupied')
+        # On APFS this creates an independent copy-on-write inode. Never run
+        # the installation in place or resolve a link inside the snapshot.
+        try:
+            _isolated(['/bin/cp', '-cP', str(source[0]), str(path)])
+        except subprocess.SubprocessError:
+            raise ApprovalChanged('cannot snapshot CLI') from None
+        cloned = _identity(path, executable=True)
+        if cloned[:2] == source[2][:2] or cloned[2] != source[2][2]:
+            raise ApprovalChanged('invalid CLI snapshot')
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as file:
+            info = os.fstat(file.fileno())
+            if (info.st_dev, info.st_ino) != cloned[:2]:
+                raise ApprovalChanged('CLI snapshot replaced')
+            os.fchmod(file.fileno(), 0o500)
         identity = _identity(path, executable=True, private=True)
 
         def guard():
@@ -226,7 +241,9 @@ class TrustedCLI:
                 versions = {key: item[2] for key, item in self.snapshots.items()}
                 if not versions:
                     raise ApprovalChanged('no verified CLI')
-                self._watermark(versions, advance, required)
+                # Nested model and bridge calls inherit the scheduler's guard.
+                self.require_watermark |= required
+                self._watermark(versions, advance, self.require_watermark)
                 return versions
         except ApprovalChanged:
             raise

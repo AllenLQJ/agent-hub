@@ -91,7 +91,7 @@ ALLOWED_DIRECT_GIT_SUBPROCESS = frozenset({
 # justification because the static check conservatively avoids data-flow tracking.
 ALLOWED_DYNAMIC_COMMANDS: dict[tuple[str, str], str] = {
     ('src/agent_hub/automation_cli.py', '_isolated'):
-        'Only system codesign and verified private native snapshots for --version and help, no git',
+        'Only system cp and codesign and verified private native snapshots for --version and help, no git',
     ('src/agent_hub/automation_runtime.py', 'Runtime._run'):
         'Only verified native CLI snapshots and fixed review bridge paths, no document-defined commands or git',
     ('src/agent_hub/adapters/base.py', 'CLI._diagnose'):

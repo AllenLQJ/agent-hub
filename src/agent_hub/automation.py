@@ -87,8 +87,8 @@ class Center:
 
     def fingerprint(self, jobs):
         programs = [self.runtime.programs(job) for job in jobs]
-        data = [str(self.manifest.resolve()), hashlib.sha256(self.manifest.read_bytes()).hexdigest(),
-                jobs, programs]
+        # Only the parsed job block is executable. Editing surrounding notes is harmless.
+        data = [str(self.manifest.resolve()), jobs, programs]
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
     def approve(self, expected, now):
@@ -107,10 +107,17 @@ class Center:
         atomic(self.pin, {'digest': expected, 'since': since, 'jobs': jobs})
 
     def authorized(self, jobs):
+        # Do not even probe the clients for an unapproved policy. Reading the
+        # signed native programs may take seconds, so recheck before using data.
+        self._approved_since(jobs)
         self.runtime.cli.verify(cli_names(jobs), required=True)
+        return self._approved_since(jobs)
+
+    def _approved_since(self, jobs):
         try:
             consent = read(self.pin)
-            if self.fingerprint(jobs) == consent['digest'] and jobs == read_jobs(self.manifest, daily=self.daily):
+            if (consent['jobs'] == jobs == read_jobs(self.manifest, daily=self.daily)
+                    and self.fingerprint(jobs) == consent['digest']):
                 return consent['since']
         except (OSError, ValueError, KeyError) as exc:
             raise ApprovalChanged('approval unavailable') from exc
